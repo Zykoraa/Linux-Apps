@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""Headless real-time Carla LV2 vocal chain daemon + preset/macro engine."""
+"""Headless real-time Carla LV2 vocal chain daemon + preset/macro/link engine."""
 
 import fcntl
 import json
 import math
 import os
+import re
 import select
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, "/usr/share/carla")
 
 MACRO_KEYS = (
+    "input_trim",
+    "gate",
     "warmth",
     "clarity",
     "compression",
@@ -28,11 +33,17 @@ MACRO_KEYS = (
     "tune_speed",
 )
 
-PRESETS = [
+PRESET_MATCH_KEYS = tuple(k for k in MACRO_KEYS if k not in ("input_trim", "scale"))
+VALID_CHANNELS = ("mix", "left", "right")
+
+BUILTIN_PRESETS = [
     {
         "name": "Studio Lead",
         "description": "Balanced modern singing \u2014 crisp presence, smooth glue, medium plate",
+        "builtin": True,
         "values": {
+            "input_trim": 0.0,
+            "gate": 25.0,
             "warmth": 45.0,
             "clarity": 55.0,
             "compression": 55.0,
@@ -46,9 +57,31 @@ PRESETS = [
         },
     },
     {
+        "name": "Studio Singing",
+        "description": "Polished modern singing \u2014 smooth Auto-Tune, airy sheen, lush stereo plate (pick song key)",
+        "builtin": True,
+        "values": {
+            "input_trim": 0.0,
+            "gate": 25.0,
+            "warmth": 48.0,
+            "clarity": 68.0,
+            "compression": 62.0,
+            "deesser": 55.0,
+            "reverb": 42.0,
+            "room_size": 52.0,
+            "slapback": 36.0,
+            "autotune": 78.0,
+            "scale": 0,
+            "tune_speed": 22.0,
+        },
+    },
+    {
         "name": "Close & Warm",
         "description": "Intimate booth tone \u2014 rich low-mid body, cozy tube warmth, tight dark room",
+        "builtin": True,
         "values": {
+            "input_trim": 0.0,
+            "gate": 30.0,
             "warmth": 82.0,
             "clarity": 25.0,
             "compression": 42.0,
@@ -64,7 +97,10 @@ PRESETS = [
     {
         "name": "Lush Ballad",
         "description": "Wide, airy, emotional \u2014 silky highs and big spacious stereo plate",
+        "builtin": True,
         "values": {
+            "input_trim": 0.0,
+            "gate": 20.0,
             "warmth": 55.0,
             "clarity": 65.0,
             "compression": 50.0,
@@ -80,7 +116,10 @@ PRESETS = [
     {
         "name": "Crisp Pop",
         "description": "Upfront radio vocal \u2014 tight lows, punchy compression, bright sheen",
+        "builtin": True,
         "values": {
+            "input_trim": 0.0,
+            "gate": 35.0,
             "warmth": 30.0,
             "clarity": 80.0,
             "compression": 75.0,
@@ -96,7 +135,10 @@ PRESETS = [
     {
         "name": "Clean Dry",
         "description": "Zero reverb or delay \u2014 pure studio EQ, dynamics, and gentle warmth",
+        "builtin": True,
         "values": {
+            "input_trim": 0.0,
+            "gate": 20.0,
             "warmth": 50.0,
             "clarity": 50.0,
             "compression": 45.0,
@@ -111,8 +153,11 @@ PRESETS = [
     },
     {
         "name": "Tuned Pop",
-        "description": "Modern pitch-corrected pop \u2014 crisp tone with active Auto-Tune (pick song key)",
+        "description": "Modern pitch-corrected pop \u2014 crisp tone with tight Auto-Tune lock (pick song key)",
+        "builtin": True,
         "values": {
+            "input_trim": 0.0,
+            "gate": 35.0,
             "warmth": 32.0,
             "clarity": 75.0,
             "compression": 70.0,
@@ -120,15 +165,18 @@ PRESETS = [
             "reverb": 36.0,
             "room_size": 40.0,
             "slapback": 40.0,
-            "autotune": 85.0,
+            "autotune": 95.0,
             "scale": 0,
-            "tune_speed": 20.0,
+            "tune_speed": 8.0,
         },
     },
     {
         "name": "Broadcast / Talk",
         "description": "Radio / podcast speaking voice \u2014 warm chest, crisp clarity, firm leveling, zero reverb",
+        "builtin": True,
         "values": {
+            "input_trim": 0.0,
+            "gate": 45.0,
             "warmth": 66.0,
             "clarity": 68.0,
             "compression": 72.0,
@@ -143,11 +191,17 @@ PRESETS = [
     },
 ]
 
-PRESET_BY_NAME = {p["name"]: p for p in PRESETS}
+BUILTIN_BY_LOWER = {p["name"].lower(): p for p in BUILTIN_PRESETS}
 
 
 def db(val_db: float) -> float:
     return 10.0 ** (val_db / 20.0)
+
+
+def lin_to_db(val: float, floor_db: float = -60.0) -> float:
+    if not math.isfinite(val) or val <= 0.0:
+        return floor_db
+    return max(floor_db, 20.0 * math.log10(val))
 
 
 def clamp(val: float, lo: float, hi: float) -> float:
@@ -163,6 +217,10 @@ def cfg_dir() -> str:
 
 def state_path() -> str:
     return os.path.join(cfg_dir(), "vocal-state.json")
+
+
+def user_presets_path() -> str:
+    return os.path.join(cfg_dir(), "vocal-presets.json")
 
 
 def runtime_dir() -> str:
@@ -184,45 +242,159 @@ def lock_path() -> str:
     return os.path.join(runtime_dir(), "betterbanana-vocal-daemon.lock")
 
 
-def default_state() -> dict:
-    p = PRESETS[0]
-    return {"preset": p["name"], "values": dict(p["values"])}
+def env_path() -> str:
+    return os.path.join(runtime_dir(), "betterbanana-vocal.env")
 
 
-def normalize_state(raw: dict) -> dict:
-    base = default_state()
-    preset_name = raw.get("preset", base["preset"])
-    vals = dict(base["values"])
-    raw_vals = raw.get("values") or {}
+def atomic_write_json(path: str, data: object) -> None:
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    base = os.path.basename(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{base}-", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def normalize_channel(val: object) -> str:
+    s = str(val or "mix").strip().lower()
+    return s if s in VALID_CHANNELS else "mix"
+
+
+def normalize_values(raw_vals: dict, base_vals: dict | None = None) -> dict:
+    ref = dict(BUILTIN_PRESETS[0]["values"])
+    if base_vals:
+        ref.update(base_vals)
+    vals = {}
+    src = raw_vals or {}
     for k in MACRO_KEYS:
-        if k in raw_vals:
-            try:
-                fv = float(raw_vals[k])
-            except (TypeError, ValueError):
-                fv = float(base["values"][k])
-            if not math.isfinite(fv):
-                fv = float(base["values"][k])
-            if k == "scale":
-                vals[k] = int(clamp(fv, 0, 24))
-            else:
-                vals[k] = round(float(clamp(fv, 0.0, 100.0)), 2)
-    matched = None
-    for p in PRESETS:
+        raw_v = src.get(k, ref[k])
+        try:
+            fv = float(raw_v)
+        except (TypeError, ValueError):
+            fv = float(ref[k])
+        if not math.isfinite(fv):
+            fv = float(ref[k])
+        if k == "scale":
+            vals[k] = int(clamp(fv, 0, 24))
+        elif k == "input_trim":
+            vals[k] = round(float(clamp(fv, -18.0, 18.0)), 2)
+        else:
+            vals[k] = round(float(clamp(fv, 0.0, 100.0)), 2)
+    return vals
+
+
+def normalize_user_preset(raw: dict) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name", "")).strip()
+    if not name or name.lower() == "custom" or name.lower() in BUILTIN_BY_LOWER:
+        return None
+    desc = str(raw.get("description", "")).strip() or "Custom user vocal preset."
+    vals = normalize_values(raw.get("values") or {})
+    vals["input_trim"] = 0.0
+    return {
+        "name": name,
+        "description": desc,
+        "builtin": False,
+        "values": vals,
+    }
+
+
+def load_user_presets() -> list[dict]:
+    try:
+        with open(user_presets_path(), "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw:
+        p = normalize_user_preset(item)
+        if p and p["name"].lower() not in seen:
+            seen.add(p["name"].lower())
+            out.append(p)
+    return out
+
+
+def save_user_presets(presets: list[dict]) -> None:
+    clean = []
+    for item in presets:
+        p = normalize_user_preset(item)
+        if p:
+            clean.append({
+                "name": p["name"],
+                "description": p["description"],
+                "values": p["values"],
+            })
+    atomic_write_json(user_presets_path(), clean)
+
+
+def all_presets() -> list[dict]:
+    return [
+        {
+            "name": p["name"],
+            "description": p["description"],
+            "builtin": True,
+            "values": dict(p["values"]),
+        }
+        for p in BUILTIN_PRESETS
+    ] + load_user_presets()
+
+
+def find_preset(name: str, presets: list[dict] | None = None) -> dict | None:
+    cand_list = presets if presets is not None else all_presets()
+    low = name.strip().lower()
+    for p in cand_list:
+        if p["name"].lower() == low:
+            return p
+    return None
+
+
+def default_state() -> dict:
+    p = BUILTIN_PRESETS[0]
+    return {
+        "preset": p["name"],
+        "input_channel": "mix",
+        "values": dict(p["values"]),
+    }
+
+
+def match_preset_name(vals: dict, presets: list[dict] | None = None) -> str:
+    cand_list = presets if presets is not None else all_presets()
+    for p in cand_list:
+        pv = p["values"]
         if all(
-            (int(vals[k]) == int(p["values"][k]))
+            (int(vals[k]) == int(pv.get(k, 0)))
             if k == "scale"
-            else (abs(float(vals[k]) - float(p["values"][k])) < 0.05)
-            for k in MACRO_KEYS
+            else (abs(float(vals[k]) - float(pv.get(k, 0.0))) < 0.05)
+            for k in PRESET_MATCH_KEYS
         ):
-            matched = p["name"]
-            break
-    if matched is not None:
-        preset_name = matched
-    elif preset_name not in PRESET_BY_NAME:
-        preset_name = "Custom"
-    else:
-        preset_name = "Custom"
-    return {"preset": preset_name, "values": vals}
+            return p["name"]
+    return "Custom"
+
+
+def normalize_state(raw: dict, presets: list[dict] | None = None) -> dict:
+    if not isinstance(raw, dict):
+        return default_state()
+    vals = normalize_values(raw.get("values") or {})
+    ch = normalize_channel(raw.get("input_channel", "mix"))
+    matched = match_preset_name(vals, presets)
+    return {
+        "preset": matched,
+        "input_channel": ch,
+        "values": vals,
+    }
 
 
 def load_state() -> dict:
@@ -235,21 +407,22 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    d = cfg_dir()
-    os.makedirs(d, exist_ok=True)
-    path = state_path()
-    fd, tmp = tempfile.mkstemp(prefix=".vocal-state-", suffix=".tmp", dir=d)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
-            f.write("\n")
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    atomic_write_json(state_path(), state)
+
+
+def apply_preset_to_state(state: dict, preset: dict) -> dict:
+    """Apply preset values while preserving the user's hardware input_trim, song scale, and input_channel."""
+    cur_vals = dict((state or {}).get("values") or {})
+    trimmed = normalize_values({"input_trim": cur_vals.get("input_trim", 0.0)})["input_trim"]
+    kept_scale = normalize_values({"scale": cur_vals.get("scale", 0)})["scale"]
+    vals = normalize_values(preset["values"])
+    vals["input_trim"] = trimmed
+    vals["scale"] = kept_scale
+    return {
+        "preset": preset["name"],
+        "input_channel": normalize_channel((state or {}).get("input_channel", "mix")),
+        "values": vals,
+    }
 
 
 def strip_external_patchbay(path: str) -> None:
@@ -261,40 +434,510 @@ def strip_external_patchbay(path: str) -> None:
         tree.write(path, encoding="UTF-8", xml_declaration=True)
 
 
+def select_channel_ports(cap_ports: list[str], channel: str) -> list[str]:
+    """Filter capture_* PipeWire ports according to channel ('mix', 'left', 'right')."""
+    if not cap_ports:
+        return []
+    ch = normalize_channel(channel)
+    if ch == "mix":
+        return list(cap_ports)
+    if ch == "left":
+        for p in cap_ports:
+            if p.endswith("_FL") or p.endswith("_MONO") or p.endswith("_AUX0"):
+                return [p]
+        return [cap_ports[0]]
+    # "right"
+    for p in cap_ports:
+        if p.endswith("_FR") or p.endswith("_AUX1"):
+            return [p]
+    return [cap_ports[1]] if len(cap_ports) >= 2 else [cap_ports[0]]
+
+
+# Canonical 13-plugin LV2 vocal chain used by both VocalDaemon and --build-carxp.
+# Indices:
+#   0:  1_PreEQ_Cleanup   (mono)
+#   1:  1b_Noise_Gate     (mono)
+#   2:  2_AutoTune        (mono)
+#   3:  3_DeEsser_Pre     (mono)
+#   4:  4_Comp_FET_Peak   (mono)
+#   5:  5_Comp_Opto_Glue  (mono)
+#   6:  6_TonalEQ_Air     (mono)
+#   7:  7_Warmth_Sat      (mono)
+#   8:  8_DeEsser_Post    (mono)
+#   9:  9a_Send_PlateHPF  (mono)
+#   10: 9b_Send_PlateRev  (stereo)
+#   11: 10_Send_Slapback  (stereo)
+#   12: 11_Bus_Limiter    (stereo)
+PLUGIN_SPECS = [
+    (
+        "1_PreEQ_Cleanup",
+        "http://lsp-plug.in/plugins/lv2/para_equalizer_x8_mono",
+        {
+            "mode": 0, "decramp": 0, "g_in": 1.0,
+            "ft_0": 2, "fm_0": 2, "s_0": 1, "f_0": 85.0,
+            "ft_1": 1, "fm_1": 0, "f_1": 240.0, "g_1": db(-2.5), "q_1": 1.4,
+            "ft_2": 1, "fm_2": 0, "f_2": 580.0, "g_2": db(-1.5), "q_2": 2.0,
+            "ft_3": 1, "fm_3": 0, "f_3": 3100.0, "g_3": db(-1.5), "q_3": 3.0,
+        },
+        None,
+    ),
+    (
+        "1b_Noise_Gate",
+        "http://lsp-plug.in/plugins/lv2/expander_mono",
+        {
+            "enabled": 1, "em": 0, "scm": 1, "shpm": 1, "shpf": 120.0,
+            "al": db(-50.5), "at": 4.0, "hold": 45.0, "rt": 160.0,
+            "er": 2.3, "kn": db(-6.0), "mk": 1.0, "cdw": 100.0,
+        },
+        None,
+    ),
+    (
+        "2_AutoTune",
+        "http://gareus.org/oss/lv2/fat1#scales",
+        {"mode": 0, "scale": 0, "filter": 0.05, "corr": 0.0, "bias": 0.15, "fastmode": 0},
+        None,
+    ),
+    (
+        "3_DeEsser_Pre",
+        "http://lsp-plug.in/plugins/lv2/mb_compressor_mono",
+        {
+            "mode": 1, "slope": 3, "ce_0": 0,
+            "cbe_1": 1, "sf_1": 5500.0, "ce_1": 1, "scm_1": 0,
+            "al_1": db(-24.0), "at_1": 1.0, "rt_1": 45.0, "cr_1": 4.0,
+            "kn_1": db(-6.0), "mk_1": 1.0,
+            "cbe_2": 1, "sf_2": 9500.0, "ce_2": 0,
+        },
+        None,
+    ),
+    (
+        "4_Comp_FET_Peak",
+        "http://lsp-plug.in/plugins/lv2/compressor_mono",
+        {
+            "sct": 0, "scm": 0, "shpm": 1, "shpf": 90.0, "cm": 0,
+            "al": db(-16.0), "at": 2.0, "rt": 55.0, "cr": 4.0,
+            "kn": db(-6.0), "mk": db(2.0),
+        },
+        None,
+    ),
+    (
+        "5_Comp_Opto_Glue",
+        "http://lsp-plug.in/plugins/lv2/compressor_mono",
+        {
+            "sct": 1, "scm": 1, "scr": 15.0, "shpm": 1, "shpf": 90.0, "cm": 0,
+            "al": db(-20.0), "at": 15.0, "rt": 220.0, "cr": 2.5,
+            "kn": db(-8.0), "mk": db(3.0),
+        },
+        None,
+    ),
+    (
+        "6_TonalEQ_Air",
+        "http://lsp-plug.in/plugins/lv2/para_equalizer_x8_mono",
+        {
+            "mode": 0,
+            "ft_0": 5, "fm_0": 0, "f_0": 180.0, "g_0": db(1.0), "q_0": 0.7,
+            "ft_1": 1, "fm_1": 0, "f_1": 3600.0, "g_1": db(2.0), "q_1": 0.9,
+            "ft_2": 3, "fm_2": 0, "f_2": 10500.0, "g_2": db(2.5), "q_2": 0.7,
+        },
+        None,
+    ),
+    ("7_Warmth_Sat", "urn:zamaudio:ZamAutoSat", {}, 0.25),
+    (
+        "8_DeEsser_Post",
+        "http://lsp-plug.in/plugins/lv2/mb_compressor_mono",
+        {
+            "mode": 1, "slope": 3, "ce_0": 0,
+            "cbe_1": 1, "sf_1": 6200.0, "ce_1": 1, "scm_1": 0,
+            "al_1": db(-22.0), "at_1": 1.0, "rt_1": 40.0, "cr_1": 3.5,
+            "kn_1": db(-6.0), "mk_1": 1.0,
+            "cbe_2": 1, "sf_2": 10000.0, "ce_2": 0,
+        },
+        None,
+    ),
+    (
+        "9a_Send_PlateHPF",
+        "http://lsp-plug.in/plugins/lv2/para_equalizer_x8_mono",
+        {
+            "mode": 0,
+            "ft_0": 2, "fm_0": 2, "s_0": 1, "f_0": 450.0,
+            "ft_1": 4, "fm_1": 2, "s_1": 0, "f_1": 7200.0,
+        },
+        None,
+    ),
+    (
+        "9b_Send_PlateRev",
+        "urn:dragonfly:plate",
+        {
+            "dry_level": 0.0, "early_level": 15.0, "algorithm": 2,
+            "width": 120.0, "predelay": 35.0, "decay": 1.6,
+            "low_cut": 200.0, "high_cut": 7500.0, "early_damp": 5500.0,
+        },
+        None,
+    ),
+    (
+        "10_Send_Slapback",
+        "http://lsp-plug.in/plugins/lv2/slap_delay_stereo",
+        {
+            "dm": 1, "dry": 0.0, "wet": db(-16.0), "drywet": 100.0,
+            "dm0": 1, "dt0": 92.0, "pl0": -65.0, "pr0": -20.0,
+            "eq0": 1, "lfc0": 1, "flc0": 350.0, "hfc0": 1, "fhc0": 4000.0,
+            "dfb0": 0.0, "dg0": 1.0,
+            "dm1": 1, "dt1": 118.0, "pl1": 20.0, "pr1": 65.0,
+            "eq1": 1, "lfc1": 1, "flc1": 350.0, "hfc1": 1, "fhc1": 4000.0,
+            "dfb1": 0.0, "dg1": 1.0,
+        },
+        None,
+    ),
+    (
+        "11_Bus_Limiter",
+        "http://lsp-plug.in/plugins/lv2/limiter_stereo",
+        {
+            "mode": 0, "th": db(-1.0), "boost": 0, "alr": 1,
+            "lk": 1.0, "at": 1.0, "rt": 15.0, "slink": 100.0, "ovs": 0,
+        },
+        None,
+    ),
+]
+
+
+def load_vocal_graph(host, cb, groups: dict, ports: dict) -> dict:
+    """Instantiate all PLUGIN_SPECS in Carla patchbay and wire serial + parallel buses."""
+    sym_maps = []
+    out_sym_maps = []
+    for idx, (label, uri, base_params, drywet) in enumerate(PLUGIN_SPECS):
+        if not host.add_plugin(cb.BINARY_NATIVE, cb.PLUGIN_LV2, None, label, uri, 0, None, 0):
+            raise RuntimeError(f"Failed to add {label} ({uri}): {host.get_last_error()}")
+        pid = host.get_current_plugin_count() - 1
+        if pid != idx:
+            raise RuntimeError(f"Unexpected plugin index {pid} != {idx}")
+
+        in_map = {}
+        out_map = {}
+        for p_idx in range(host.get_parameter_count(pid)):
+            pd = host.get_parameter_data(pid, p_idx)
+            sym = host.get_parameter_info(pid, p_idx)["symbol"]
+            if pd["type"] == cb.PARAMETER_INPUT:
+                in_map[sym] = p_idx
+            elif pd["type"] == cb.PARAMETER_OUTPUT:
+                out_map[sym] = p_idx
+        sym_maps.append(in_map)
+        out_sym_maps.append(out_map)
+
+        for sym, val in base_params.items():
+            if sym not in in_map:
+                raise KeyError(f"Plugin '{label}' (id={pid}) missing parameter symbol '{sym}'")
+            host.set_parameter_value(pid, in_map[sym], float(val))
+        host.set_active(pid, True)
+        if drywet is not None:
+            host.set_drywet(pid, float(drywet))
+
+    groups.clear()
+    ports.clear()
+    host.patchbay_refresh(False)
+    for _ in range(40):
+        host.engine_idle()
+        time.sleep(0.01)
+
+    audio_in_gid = None
+    audio_out_gid = None
+    plug_gid = {}
+    for gid, (_icon, plug_id, gname) in groups.items():
+        if plug_id == -1 and gname == "Audio Input":
+            audio_in_gid = gid
+        elif plug_id == -1 and gname == "Audio Output":
+            audio_out_gid = gid
+        elif plug_id >= 0:
+            plug_gid[plug_id] = gid
+
+    if audio_in_gid is None or audio_out_gid is None or len(plug_gid) != len(PLUGIN_SPECS):
+        raise RuntimeError(f"Incomplete patchbay groups: {groups}")
+
+    def audio_ports(gid: int, is_input: bool) -> list[int]:
+        out = []
+        for port_id in sorted(ports.get(gid, {})):
+            hints, _ = ports[gid][port_id]
+            if not (hints & cb.PATCHBAY_PORT_TYPE_AUDIO):
+                continue
+            if bool(hints & cb.PATCHBAY_PORT_IS_INPUT) == is_input:
+                out.append(port_id)
+        return out
+
+    def connect(sg: int, sp: int, dg: int, dp: int) -> None:
+        if not host.patchbay_connect(False, sg, sp, dg, dp):
+            raise RuntimeError(f"patchbay_connect failed {sg}:{sp}->{dg}:{dp}: {host.get_last_error()}")
+
+    in_ports = audio_ports(audio_in_gid, False)
+    out_ports = audio_ports(audio_out_gid, True)
+    p_in = {pid: audio_ports(plug_gid[pid], True) for pid in range(len(PLUGIN_SPECS))}
+    p_out = {pid: audio_ports(plug_gid[pid], False) for pid in range(len(PLUGIN_SPECS))}
+
+    # Serial chain: Audio Input[0] -> 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8
+    connect(audio_in_gid, in_ports[0], plug_gid[0], p_in[0][0])
+    for i in range(8):
+        connect(plug_gid[i], p_out[i][0], plug_gid[i + 1], p_in[i + 1][0])
+
+    # Parallel dry from 8 (8_DeEsser_Post) -> 12 (11_Bus_Limiter L/R)
+    connect(plug_gid[8], p_out[8][0], plug_gid[12], p_in[12][0])
+    connect(plug_gid[8], p_out[8][0], plug_gid[12], p_in[12][1])
+
+    # Parallel plate reverb send: 8 -> 9 (9a_Send_PlateHPF) -> 10 (9b_Send_PlateRev L/R) -> 12 (L/R)
+    connect(plug_gid[8], p_out[8][0], plug_gid[9], p_in[9][0])
+    connect(plug_gid[9], p_out[9][0], plug_gid[10], p_in[10][0])
+    connect(plug_gid[9], p_out[9][0], plug_gid[10], p_in[10][1])
+    connect(plug_gid[10], p_out[10][0], plug_gid[12], p_in[12][0])
+    connect(plug_gid[10], p_out[10][1], plug_gid[12], p_in[12][1])
+
+    # Parallel slapback send: 8 -> 11 (10_Send_Slapback L/R) -> 12 (L/R)
+    connect(plug_gid[8], p_out[8][0], plug_gid[11], p_in[11][0])
+    connect(plug_gid[8], p_out[8][0], plug_gid[11], p_in[11][1])
+    connect(plug_gid[11], p_out[11][0], plug_gid[12], p_in[12][0])
+    connect(plug_gid[11], p_out[11][1], plug_gid[12], p_in[12][1])
+
+    # Final stereo out: 12(L/R) -> Audio Output(L/R)
+    connect(plug_gid[12], p_out[12][0], audio_out_gid, out_ports[0])
+    connect(plug_gid[12], p_out[12][1], audio_out_gid, out_ports[1])
+
+    for _ in range(25):
+        host.engine_idle()
+        time.sleep(0.01)
+
+    return {
+        "sym_maps": sym_maps,
+        "out_sym_maps": out_sym_maps,
+        "audio_in_gid": audio_in_gid,
+        "audio_out_gid": audio_out_gid,
+        "in_ports": in_ports,
+        "out_ports": out_ports,
+        "plug_gid": plug_gid,
+        "p_in": p_in,
+        "p_out": p_out,
+    }
+
+
+def build_carxp_file(out_path: str) -> int:
+    import carla_backend as cb  # noqa: E402
+
+    out_abs = os.path.abspath(out_path)
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+    host = cb.CarlaHostDLL("/usr/lib/carla/libcarla_standalone2.so", False)
+    host.set_engine_option(cb.ENGINE_OPTION_PROCESS_MODE, cb.ENGINE_PROCESS_MODE_PATCHBAY, "")
+
+    groups = {}
+    ports = {}
+    conns = []
+
+    def on_callback(_ptr, action, plugin_id, v1, v2, _v3, _vf, vstr):
+        text = vstr.decode("utf-8", errors="replace") if isinstance(vstr, bytes) else (vstr or "")
+        if action == cb.ENGINE_CALLBACK_PATCHBAY_CLIENT_ADDED:
+            groups[plugin_id] = (v1, v2, text)
+        elif action == cb.ENGINE_CALLBACK_PATCHBAY_CLIENT_RENAMED:
+            if plugin_id in groups:
+                icon, plug_id, _ = groups[plugin_id]
+                groups[plugin_id] = (icon, plug_id, text)
+        elif action == cb.ENGINE_CALLBACK_PATCHBAY_PORT_ADDED:
+            ports.setdefault(plugin_id, {})[v1] = (v2, text)
+        elif action == cb.ENGINE_CALLBACK_PATCHBAY_CONNECTION_ADDED:
+            conns.append(text)
+
+    host.set_engine_callback(on_callback)
+    if not host.engine_init("JACK", "vocal_chain_builder"):
+        raise RuntimeError(f"Carla engine_init failed: {host.get_last_error()}")
+
+    try:
+        load_vocal_graph(host, cb, groups, ports)
+        if not host.save_project(out_abs):
+            raise RuntimeError(f"save_project failed: {host.get_last_error()}")
+        strip_external_patchbay(out_abs)
+        print(f"Saved {out_abs} with {len(PLUGIN_SPECS)} plugins and {len(conns)} connections.")
+        return 0
+    finally:
+        host.engine_close()
+
+
+def read_target_env() -> tuple[str, str]:
+    """Read BB_VOCAL_MIC / BB_VOCAL_CABLE from env file with lastgood.bbp fallback."""
+    mic = ""
+    cable = "bb_cable2"
+    ep = env_path()
+    try:
+        with open(ep, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.rstrip("\r\n")
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if len(v) >= 2 and v.startswith("'") and v.endswith("'"):
+                    v = v[1:-1]
+                if k == "BB_VOCAL_MIC":
+                    mic = v
+                elif k == "BB_VOCAL_CABLE" and v:
+                    cable = v
+    except OSError:
+        pass
+
+    if not mic or mic.startswith("cable:"):
+        bbp = os.path.join(cfg_dir(), "lastgood.bbp")
+        try:
+            with open(bbp, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("strip.0.device "):
+                        d = line[len("strip.0.device "):].strip()
+                        if d and not d.startswith("cable:"):
+                            mic = d
+                        break
+        except OSError:
+            pass
+    return mic, cable
+
+
+def resolve_pw_mic_ports(out_ports: list[str], mic_spec: str, channel: str) -> list[str]:
+    cap_ports: list[str] = []
+    if mic_spec and not mic_spec.startswith("cable:"):
+        if ":" in mic_spec:
+            if mic_spec in out_ports:
+                return [mic_spec]
+        else:
+            prefix = f"{mic_spec}:capture_"
+            cap_ports = [p for p in out_ports if p.startswith(prefix)]
+            if not cap_ports:
+                prefix2 = f"{mic_spec}:"
+                cap_ports = [p for p in out_ports if p.startswith(prefix2) and ":monitor_" not in p]
+    if not cap_ports:
+        first_node = ""
+        for p in out_ports:
+            if p.startswith("alsa_input.") and ":capture_" in p:
+                first_node = p.split(":", 1)[0]
+                break
+        if first_node:
+            cap_ports = [p for p in out_ports if p.startswith(f"{first_node}:capture_")]
+    return select_channel_ports(cap_ports, channel)
+
+
+def save_custom_preset(presets: list[dict], name: str, description: str, cur_values: dict) -> tuple[list[dict], dict]:
+    clean_name = name.strip()
+    if not clean_name:
+        raise ValueError("Preset name cannot be empty")
+    if clean_name.lower() == "custom":
+        raise ValueError("Cannot overwrite '(Custom)'")
+    if clean_name.lower() in BUILTIN_BY_LOWER:
+        raise ValueError(f"Cannot overwrite built-in preset '{clean_name}'")
+
+    clean_desc = (description or "").strip() or "Custom user vocal preset."
+    vals = normalize_values(cur_values)
+    vals["input_trim"] = 0.0
+    entry = {
+        "name": clean_name,
+        "description": clean_desc,
+        "builtin": False,
+        "values": vals,
+    }
+    user_list = [p for p in presets if not p.get("builtin")]
+    replaced = False
+    for i, existing in enumerate(user_list):
+        if existing["name"].lower() == clean_name.lower():
+            user_list[i] = entry
+            replaced = True
+            break
+    if not replaced:
+        user_list.append(entry)
+    save_user_presets(user_list)
+    return all_presets(), entry
+
+
+def delete_custom_preset(presets: list[dict], name: str) -> list[dict]:
+    clean_name = name.strip()
+    if not clean_name:
+        raise ValueError("Missing preset name")
+    if clean_name.lower() in BUILTIN_BY_LOWER:
+        raise ValueError(f"Cannot delete built-in preset '{clean_name}'")
+    user_list = [p for p in presets if not p.get("builtin")]
+    kept = [p for p in user_list if p["name"].lower() != clean_name.lower()]
+    if len(kept) == len(user_list):
+        raise ValueError(f"Custom preset not found: {clean_name}")
+    save_user_presets(kept)
+    return all_presets()
+
+
 def run_offline_cli(argv: list[str]) -> int:
     flag = argv[0]
+    if flag == "--build-carxp":
+        default_out = os.path.abspath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "packaging", "vocal-chain.carxp")
+        )
+        out_p = argv[1] if len(argv) > 1 else default_out
+        return build_carxp_file(out_p)
+
+    presets = all_presets()
     if flag == "--print-presets":
-        for p in PRESETS:
+        for p in presets:
             print(p["name"])
         return 0
     if flag == "--print-presets-json":
-        print(json.dumps(PRESETS))
+        print(json.dumps(presets))
         return 0
     if flag == "--print-state":
-        print(json.dumps({"ok": True, "state": load_state(), "presets": PRESETS}))
+        print(json.dumps({"ok": True, "state": load_state(), "presets": presets}))
         return 0
     if flag == "--reset-offline":
         st = default_state()
         save_state(st)
-        print(json.dumps({"ok": True, "state": st, "presets": PRESETS}))
+        print(json.dumps({"ok": True, "state": st, "presets": presets}))
         return 0
     if flag == "--preset-offline":
         if len(argv) < 2:
             print("Missing preset name", file=sys.stderr)
             return 1
         name = argv[1]
-        p = PRESET_BY_NAME.get(name)
-        if p is None:
-            for cand in PRESETS:
-                if cand["name"].lower() == name.lower():
-                    p = cand
-                    break
+        p = find_preset(name, presets)
         if p is None:
             print(f"Unknown preset: {name}", file=sys.stderr)
             return 1
-        st = {"preset": p["name"], "values": dict(p["values"])}
+        st = apply_preset_to_state(load_state(), p)
         save_state(st)
-        print(json.dumps({"ok": True, "state": st, "presets": PRESETS}))
+        print(json.dumps({"ok": True, "state": st, "presets": presets}))
+        return 0
+    if flag == "--channel-offline":
+        if len(argv) < 2:
+            print("Missing channel (mix|left|right)", file=sys.stderr)
+            return 1
+        ch = argv[1].strip().lower()
+        if ch not in VALID_CHANNELS:
+            print(f"Invalid channel '{ch}' (expected mix|left|right)", file=sys.stderr)
+            return 1
+        st = load_state()
+        st["input_channel"] = ch
+        st = normalize_state(st, presets)
+        save_state(st)
+        print(json.dumps({"ok": True, "state": st, "presets": presets}))
+        return 0
+    if flag == "--save-preset-offline":
+        if len(argv) < 2:
+            print("Missing preset name", file=sys.stderr)
+            return 1
+        name = argv[1]
+        desc = argv[2] if len(argv) > 2 else ""
+        st = load_state()
+        try:
+            presets, entry = save_custom_preset(presets, name, desc, st["values"])
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        st = apply_preset_to_state(st, entry)
+        save_state(st)
+        print(json.dumps({"ok": True, "state": st, "presets": presets}))
+        return 0
+    if flag == "--delete-preset-offline":
+        if len(argv) < 2:
+            print("Missing preset name", file=sys.stderr)
+            return 1
+        name = argv[1]
+        try:
+            presets = delete_custom_preset(presets, name)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        st = normalize_state(load_state(), presets)
+        save_state(st)
+        print(json.dumps({"ok": True, "state": st, "presets": presets}))
         return 0
     if flag == "--set-offline":
         st = load_state()
@@ -317,29 +960,47 @@ def run_offline_cli(argv: list[str]) -> int:
                 print(f"Non-finite value for {k}: {v}", file=sys.stderr)
                 return 1
             vals[k] = int(fv) if k == "scale" else fv
-        st = normalize_state({"preset": "Custom", "values": vals})
+        st = normalize_state({"preset": st.get("preset", "Custom"), "input_channel": st.get("input_channel", "mix"), "values": vals}, presets)
         save_state(st)
-        print(json.dumps({"ok": True, "state": st, "presets": PRESETS}))
+        print(json.dumps({"ok": True, "state": st, "presets": presets}))
         return 0
     return -1
 
 
 class VocalDaemon:
-    def __init__(self) -> None:
+    def __init__(self, disable_link_watcher: bool = False, client_name: str = "VocalChain") -> None:
         import carla_backend as cb  # noqa: E402
 
         self.cb = cb
+        self.client_name = client_name
         self.host = cb.CarlaHostDLL("/usr/lib/carla/libcarla_standalone2.so", False)
         self.host.set_engine_option(cb.ENGINE_OPTION_PROCESS_MODE, cb.ENGINE_PROCESS_MODE_PATCHBAY, "")
         self.host.set_engine_option(cb.ENGINE_OPTION_OSC_ENABLED, 0, "")
 
         self.groups: dict[int, tuple[int, int, str]] = {}
         self.ports: dict[int, dict[int, tuple[int, str]]] = {}
+        self.conn_by_key: dict[tuple[int, int, int, int], int] = {}
+        self.key_by_conn: dict[int, tuple[int, int, int, int]] = {}
+        self.graph: dict = {}
         self.sym_maps: list[dict[str, int]] = []
-        self.state = load_state()
-        self.running = True
+        self.out_sym_maps: list[dict[str, int]] = []
 
-        def on_callback(_ptr, action, plugin_id, v1, v2, v3, _vf, vstr):
+        self.presets = all_presets()
+        self.state = normalize_state(load_state(), self.presets)
+        self.bypass = False
+        self.autotune_inline = True
+        self.running = True
+        self._state_dirty = False
+        self._dirty_at = 0.0
+
+        self._disable_link_watcher = disable_link_watcher or os.environ.get("BB_VOCAL_NO_LINK_WATCHER") == "1"
+        self._link_lock = threading.Lock()
+        self._link_wake = threading.Event()
+        self._link_thread: threading.Thread | None = None
+        self.link_ok = False
+        self.linked_mics: list[str] = []
+
+        def on_callback(_ptr, action, plugin_id, v1, v2, _v3, _vf, vstr):
             text = vstr.decode("utf-8", errors="replace") if isinstance(vstr, bytes) else (vstr or "")
             if action == cb.ENGINE_CALLBACK_PATCHBAY_CLIENT_ADDED:
                 self.groups[plugin_id] = (v1, v2, text)
@@ -349,208 +1010,55 @@ class VocalDaemon:
                     self.groups[plugin_id] = (icon, plug_id, text)
             elif action == cb.ENGINE_CALLBACK_PATCHBAY_PORT_ADDED:
                 self.ports.setdefault(plugin_id, {})[v1] = (v2, text)
+            elif action == cb.ENGINE_CALLBACK_PATCHBAY_CONNECTION_ADDED:
+                parts = text.split(":")
+                if len(parts) == 4:
+                    try:
+                        key = (int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]))
+                        self.conn_by_key[key] = plugin_id
+                        self.key_by_conn[plugin_id] = key
+                    except ValueError:
+                        pass
+            elif action == cb.ENGINE_CALLBACK_PATCHBAY_CONNECTION_REMOVED:
+                old = self.key_by_conn.pop(plugin_id, None)
+                if old is not None and self.conn_by_key.get(old) == plugin_id:
+                    del self.conn_by_key[old]
 
         self.host.set_engine_callback(on_callback)
+
+    def _pump_idle(self, n: int = 8) -> None:
+        for _ in range(n):
+            self.host.engine_idle()
+            time.sleep(0.004)
+
+    def _pb_connect(self, sg: int, sp: int, dg: int, dp: int) -> None:
+        key = (sg, sp, dg, dp)
+        if key in self.conn_by_key:
+            return
+        if not self.host.patchbay_connect(False, sg, sp, dg, dp):
+            raise RuntimeError(f"patchbay_connect failed {key}: {self.host.get_last_error()}")
+
+    def _pb_disconnect(self, sg: int, sp: int, dg: int, dp: int) -> None:
+        cid = self.conn_by_key.get((sg, sp, dg, dp))
+        if cid is not None:
+            self.host.patchbay_disconnect(False, cid)
 
     def start_engine(self) -> None:
         cb = self.cb
         host = self.host
-        if not host.engine_init("JACK", "VocalChain"):
+        if not host.engine_init("JACK", self.client_name):
             raise RuntimeError(f"Carla engine_init failed: {host.get_last_error()}")
 
-        plugins = [
-            (
-                "1_PreEQ_Cleanup",
-                "http://lsp-plug.in/plugins/lv2/para_equalizer_x8_mono",
-                {
-                    "mode": 0, "decramp": 0,
-                    "ft_0": 2, "fm_0": 2, "s_0": 1, "f_0": 85.0,
-                    "ft_1": 1, "fm_1": 0, "f_1": 240.0, "g_1": db(-2.5), "q_1": 1.4,
-                    "ft_2": 1, "fm_2": 0, "f_2": 580.0, "g_2": db(-1.5), "q_2": 2.0,
-                    "ft_3": 1, "fm_3": 0, "f_3": 3100.0, "g_3": db(-1.5), "q_3": 3.0,
-                },
-            ),
-            (
-                "2_AutoTune",
-                "http://gareus.org/oss/lv2/fat1#scales",
-                {"mode": 0, "scale": 0, "filter": 0.10, "corr": 0.0, "bias": 0.5, "fastmode": 0},
-            ),
-            (
-                "3_DeEsser_Pre",
-                "http://lsp-plug.in/plugins/lv2/mb_compressor_mono",
-                {
-                    "mode": 1, "slope": 3, "ce_0": 0, "cbe_1": 1, "sf_1": 5500.0,
-                    "ce_1": 1, "scm_1": 0, "al_1": db(-24.0), "at_1": 1.0,
-                    "rt_1": 45.0, "cr_1": 4.0, "kn_1": db(-6.0), "mk_1": 1.0,
-                },
-            ),
-            (
-                "4_Comp_FET_Peak",
-                "http://lsp-plug.in/plugins/lv2/compressor_mono",
-                {
-                    "sct": 0, "scm": 0, "shpm": 1, "shpf": 90.0, "cm": 0,
-                    "al": db(-16.0), "at": 2.0, "rt": 55.0, "cr": 4.0,
-                    "kn": db(-6.0), "mk": db(2.0),
-                },
-            ),
-            (
-                "5_Comp_Opto_Glue",
-                "http://lsp-plug.in/plugins/lv2/compressor_mono",
-                {
-                    "sct": 1, "scm": 1, "scr": 15.0, "shpm": 1, "shpf": 90.0, "cm": 0,
-                    "al": db(-20.0), "at": 15.0, "rt": 220.0, "cr": 2.5,
-                    "kn": db(-8.0), "mk": db(3.0),
-                },
-            ),
-            (
-                "6_TonalEQ_Air",
-                "http://lsp-plug.in/plugins/lv2/para_equalizer_x8_mono",
-                {
-                    "mode": 0,
-                    "ft_0": 5, "fm_0": 0, "f_0": 180.0, "g_0": db(1.0), "q_0": 0.7,
-                    "ft_1": 1, "fm_1": 0, "f_1": 3600.0, "g_1": db(2.0), "q_1": 0.9,
-                    "ft_2": 3, "fm_2": 0, "f_2": 10500.0, "g_2": db(2.5), "q_2": 0.7,
-                },
-            ),
-            ("7_Warmth_Sat", "urn:zamaudio:ZamAutoSat", {}),
-            (
-                "8_DeEsser_Post",
-                "http://lsp-plug.in/plugins/lv2/mb_compressor_mono",
-                {
-                    "mode": 1, "slope": 3, "ce_0": 0, "cbe_1": 1, "sf_1": 6200.0,
-                    "ce_1": 1, "scm_1": 0, "al_1": db(-22.0), "at_1": 1.0,
-                    "rt_1": 40.0, "cr_1": 3.5, "kn_1": db(-6.0), "mk_1": 1.0,
-                },
-            ),
-            (
-                "9a_Send_PlateHPF",
-                "http://lsp-plug.in/plugins/lv2/para_equalizer_x8_mono",
-                {
-                    "mode": 0,
-                    "ft_0": 2, "fm_0": 2, "s_0": 1, "f_0": 450.0,
-                    "ft_1": 4, "fm_1": 2, "s_1": 0, "f_1": 7200.0,
-                },
-            ),
-            (
-                "9b_Send_PlateRev",
-                "urn:dragonfly:plate",
-                {
-                    "dry_level": 0.0, "early_level": 15.0, "algorithm": 2,
-                    "width": 120.0, "predelay": 35.0, "decay": 1.6,
-                    "low_cut": 200.0, "high_cut": 7500.0, "early_damp": 5500.0,
-                },
-            ),
-            (
-                "10_Send_Slapback",
-                "http://lsp-plug.in/plugins/lv2/slap_delay_stereo",
-                {
-                    "dm": 1, "dry": 0.0, "wet": db(-16.0), "drywet": 100.0,
-                    "dm0": 1, "dt0": 105.0, "pl0": -25.0, "pr0": 25.0,
-                    "eq0": 1, "lfc0": 1, "flc0": 350.0, "hfc0": 1, "fhc0": 4000.0,
-                    "dfb0": 0.0, "dg0": 1.0,
-                },
-            ),
-            (
-                "11_Bus_Limiter",
-                "http://lsp-plug.in/plugins/lv2/limiter_stereo",
-                {
-                    "mode": 0, "th": db(-1.0), "boost": 0, "alr": 1,
-                    "lk": 1.0, "at": 1.0, "rt": 15.0, "slink": 100.0, "ovs": 0,
-                },
-            ),
-        ]
-
-        self.sym_maps.clear()
-        for idx, (label, uri, base_params) in enumerate(plugins):
-            if not host.add_plugin(cb.BINARY_NATIVE, cb.PLUGIN_LV2, None, label, uri, 0, None, 0):
-                raise RuntimeError(f"Failed to add {label} ({uri}): {host.get_last_error()}")
-            pid = host.get_current_plugin_count() - 1
-            if pid != idx:
-                raise RuntimeError(f"Unexpected plugin index {pid} != {idx}")
-
-            sym_map = {}
-            for p_idx in range(host.get_parameter_count(pid)):
-                pd = host.get_parameter_data(pid, p_idx)
-                if pd["type"] == cb.PARAMETER_INPUT:
-                    sym_map[host.get_parameter_info(pid, p_idx)["symbol"]] = p_idx
-            self.sym_maps.append(sym_map)
-            for sym, val in base_params.items():
-                self.set_param(pid, sym, val)
-            host.set_active(pid, True)
-
-        self.groups.clear()
-        self.ports.clear()
-        host.patchbay_refresh(False)
-        for _ in range(40):
-            host.engine_idle()
-            time.sleep(0.01)
-
-        audio_in_gid = None
-        audio_out_gid = None
-        plug_gid = {}
-        for gid, (_icon, plug_id, gname) in self.groups.items():
-            if plug_id == -1 and gname == "Audio Input":
-                audio_in_gid = gid
-            elif plug_id == -1 and gname == "Audio Output":
-                audio_out_gid = gid
-            elif plug_id >= 0:
-                plug_gid[plug_id] = gid
-
-        if audio_in_gid is None or audio_out_gid is None or len(plug_gid) != len(plugins):
-            raise RuntimeError(f"Incomplete patchbay groups: {self.groups}")
-
-        def audio_ports(gid: int, is_input: bool) -> list[int]:
-            out = []
-            for port_id in sorted(self.ports.get(gid, {})):
-                hints, _ = self.ports[gid][port_id]
-                if not (hints & cb.PATCHBAY_PORT_TYPE_AUDIO):
-                    continue
-                if bool(hints & cb.PATCHBAY_PORT_IS_INPUT) == is_input:
-                    out.append(port_id)
-            return out
-
-        def connect(sg: int, sp: int, dg: int, dp: int) -> None:
-            if not host.patchbay_connect(False, sg, sp, dg, dp):
-                raise RuntimeError(f"patchbay_connect failed {sg}:{sp}->{dg}:{dp}")
-
-        in_l = audio_ports(audio_in_gid, False)[0]
-        out_l, out_r = audio_ports(audio_out_gid, True)[:2]
-
-        connect(audio_in_gid, in_l, plug_gid[0], audio_ports(plug_gid[0], True)[0])
-        for i in range(7):
-            connect(plug_gid[i], audio_ports(plug_gid[i], False)[0],
-                    plug_gid[i + 1], audio_ports(plug_gid[i + 1], True)[0])
-
-        src_dry = audio_ports(plug_gid[7], False)[0]
-        lim_in = audio_ports(plug_gid[11], True)
-        connect(plug_gid[7], src_dry, plug_gid[11], lim_in[0])
-        connect(plug_gid[7], src_dry, plug_gid[11], lim_in[1])
-
-        hpf_in = audio_ports(plug_gid[8], True)[0]
-        hpf_out = audio_ports(plug_gid[8], False)[0]
-        rev_in = audio_ports(plug_gid[9], True)
-        rev_out = audio_ports(plug_gid[9], False)
-        connect(plug_gid[7], src_dry, plug_gid[8], hpf_in)
-        connect(plug_gid[8], hpf_out, plug_gid[9], rev_in[0])
-        connect(plug_gid[8], hpf_out, plug_gid[9], rev_in[1])
-        connect(plug_gid[9], rev_out[0], plug_gid[11], lim_in[0])
-        connect(plug_gid[9], rev_out[1], plug_gid[11], lim_in[1])
-
-        slap_in = audio_ports(plug_gid[10], True)
-        slap_out = audio_ports(plug_gid[10], False)
-        connect(plug_gid[7], src_dry, plug_gid[10], slap_in[0])
-        connect(plug_gid[7], src_dry, plug_gid[10], slap_in[1])
-        connect(plug_gid[10], slap_out[0], plug_gid[11], lim_in[0])
-        connect(plug_gid[10], slap_out[1], plug_gid[11], lim_in[1])
-
-        lim_out = audio_ports(plug_gid[11], False)
-        connect(plug_gid[11], lim_out[0], audio_out_gid, out_l)
-        connect(plug_gid[11], lim_out[1], audio_out_gid, out_r)
+        self.conn_by_key.clear()
+        self.key_by_conn.clear()
+        self.graph = load_vocal_graph(host, cb, self.groups, self.ports)
+        self.sym_maps = self.graph["sym_maps"]
+        self.out_sym_maps = self.graph["out_sym_maps"]
+        self.autotune_inline = True
+        self.bypass = False
 
         self.apply_macros(self.state["values"])
-        for _ in range(20):
-            host.engine_idle()
-            time.sleep(0.01)
+        self._pump_idle(12)
 
     def set_param(self, pid: int, symbol: str, val: float) -> None:
         idx = self.sym_maps[pid].get(symbol)
@@ -558,7 +1066,62 @@ class VocalDaemon:
             raise KeyError(f"Plugin {pid} missing symbol {symbol}")
         self.host.set_parameter_value(pid, idx, float(val))
 
+    def read_out_param(self, pid: int, symbol: str, default: float = 0.0) -> float:
+        idx = self.out_sym_maps[pid].get(symbol)
+        if idx is None:
+            return default
+        val = float(self.host.get_current_parameter_value(pid, idx))
+        return val if math.isfinite(val) else default
+
+    def set_autotune_inline(self, inline: bool) -> None:
+        if inline == self.autotune_inline or not self.graph:
+            return
+        pg = self.graph["plug_gid"]
+        pin = self.graph["p_in"]
+        pout = self.graph["p_out"]
+        g1, g2, g3 = pg[1], pg[2], pg[3]
+        if inline:
+            self.host.set_active(2, True)
+            self._pb_connect(g1, pout[1][0], g2, pin[2][0])
+            self._pb_connect(g2, pout[2][0], g3, pin[3][0])
+            self._pump_idle(6)
+            self._pb_disconnect(g1, pout[1][0], g3, pin[3][0])
+        else:
+            self._pb_connect(g1, pout[1][0], g3, pin[3][0])
+            self._pump_idle(6)
+            self._pb_disconnect(g1, pout[1][0], g2, pin[2][0])
+            self._pb_disconnect(g2, pout[2][0], g3, pin[3][0])
+            self.host.set_active(2, False)
+        self._pump_idle(6)
+        self.autotune_inline = inline
+
+    def set_bypass(self, enabled: bool) -> None:
+        if enabled == self.bypass or not self.graph:
+            return
+        ain_g = self.graph["audio_in_gid"]
+        aout_g = self.graph["audio_out_gid"]
+        ain_p = self.graph["in_ports"][0]
+        aout_l, aout_r = self.graph["out_ports"][0], self.graph["out_ports"][1]
+        lim_g = self.graph["plug_gid"][12]
+        lim_l, lim_r = self.graph["p_out"][12][0], self.graph["p_out"][12][1]
+        if enabled:
+            self._pb_connect(ain_g, ain_p, aout_g, aout_l)
+            self._pb_connect(ain_g, ain_p, aout_g, aout_r)
+            self._pump_idle(6)
+            self._pb_disconnect(lim_g, lim_l, aout_g, aout_l)
+            self._pb_disconnect(lim_g, lim_r, aout_g, aout_r)
+        else:
+            self._pb_connect(lim_g, lim_l, aout_g, aout_l)
+            self._pb_connect(lim_g, lim_r, aout_g, aout_r)
+            self._pump_idle(6)
+            self._pb_disconnect(ain_g, ain_p, aout_g, aout_l)
+            self._pb_disconnect(ain_g, ain_p, aout_g, aout_r)
+        self._pump_idle(6)
+        self.bypass = enabled
+
     def apply_macros(self, v: dict) -> None:
+        trim = float(v["input_trim"])
+        gt = float(v["gate"]) / 100.0
         w = float(v["warmth"]) / 100.0
         cl = float(v["clarity"]) / 100.0
         cp = float(v["compression"]) / 100.0
@@ -570,69 +1133,283 @@ class VocalDaemon:
         sc = int(clamp(float(v["scale"]), 0, 24))
         sp = float(v["tune_speed"]) / 100.0
 
-        # Warmth
+        # Input Trim (0: 1_PreEQ_Cleanup)
+        self.set_param(0, "g_in", db(trim))
+
+        # Front Noise Gate / Expander (1: 1b_Noise_Gate)
+        if gt <= 0.0:
+            self.set_param(1, "enabled", 0.0)
+        else:
+            self.set_param(1, "enabled", 1.0)
+            self.set_param(1, "al", db(-58.0 + gt * 30.0))
+            self.set_param(1, "er", 1.4 + gt * 3.6)
+
+        # Warmth (0: 1_PreEQ_Cleanup, 6: 6_TonalEQ_Air, 7: 7_Warmth_Sat)
         self.set_param(0, "f_0", 105.0 - w * 37.0)
         self.set_param(0, "g_1", db(-3.5 + w * 2.7))
-        self.set_param(5, "g_0", db(-1.5 + w * 5.0))
-        self.host.set_drywet(6, w * 0.5)
+        self.set_param(6, "g_0", db(-1.5 + w * 5.0))
+        self.host.set_drywet(7, w * 0.5)
 
-        # Clarity
-        self.set_param(5, "g_1", db(-1.5 + cl * 5.0))
-        self.set_param(5, "g_2", db(-1.5 + cl * 6.0))
-        self.set_param(9, "high_cut", 3800.0 + cl * 5000.0)
-        self.set_param(9, "early_damp", 2800.0 + cl * 3800.0)
-        self.set_param(8, "f_1", 4500.0 + cl * 4000.0)
+        # Clarity (6: 6_TonalEQ_Air, 9: 9a_Send_PlateHPF, 10: 9b_Send_PlateRev)
+        self.set_param(6, "g_1", db(-1.5 + cl * 5.0))
+        self.set_param(6, "g_2", db(-1.5 + cl * 6.0))
+        self.set_param(10, "high_cut", 3800.0 + cl * 5000.0)
+        self.set_param(10, "early_damp", 2800.0 + cl * 3800.0)
+        self.set_param(9, "f_1", 4500.0 + cl * 4000.0)
 
-        # Compression (FET + Opto)
-        self.set_param(3, "al", db(-8.0 - cp * 16.0))
-        self.set_param(3, "cr", 2.0 + cp * 3.5)
-        self.set_param(3, "mk", db(cp * 3.5))
-        self.set_param(4, "al", db(-10.0 - cp * 18.0))
-        self.set_param(4, "cr", 1.5 + cp * 2.0)
-        self.set_param(4, "mk", db(cp * 4.5))
+        # Compression FET (4) + Opto (5)
+        self.set_param(4, "al", db(-8.0 - cp * 16.0))
+        self.set_param(4, "cr", 2.0 + cp * 3.5)
+        self.set_param(4, "mk", db(cp * 3.5))
+        self.set_param(5, "al", db(-10.0 - cp * 18.0))
+        self.set_param(5, "cr", 1.5 + cp * 2.0)
+        self.set_param(5, "mk", db(cp * 4.5))
 
-        # De-Esser (Pre + Post)
-        self.set_param(2, "al_1", db(-10.0 - ds * 24.0))
-        self.set_param(2, "cr_1", 1.5 + ds * 4.0)
-        self.set_param(7, "al_1", db(-10.0 - ds * 22.0))
-        self.set_param(7, "cr_1", 1.5 + ds * 3.5)
+        # De-Esser Pre (3) + Post (8)
+        self.set_param(3, "al_1", db(-10.0 - ds * 24.0))
+        self.set_param(3, "cr_1", 1.5 + ds * 4.0)
+        self.set_param(8, "al_1", db(-10.0 - ds * 22.0))
+        self.set_param(8, "cr_1", 1.5 + ds * 3.5)
 
-        # Reverb & Room Size
-        self.set_param(9, "dry_level", 0.0)
-        self.set_param(9, "early_level", rv * 38.0)
-        self.set_param(9, "decay", 0.4 + rm * 3.1)
-        self.set_param(9, "predelay", 10.0 + rm * 55.0)
-        self.set_param(9, "width", 90.0 + rm * 55.0)
+        # Reverb & Room Size (10: 9b_Send_PlateRev)
+        self.set_param(10, "dry_level", 0.0)
+        self.set_param(10, "early_level", rv * 38.0)
+        self.set_param(10, "decay", 0.4 + rm * 3.1)
+        self.set_param(10, "predelay", 10.0 + rm * 55.0)
+        self.set_param(10, "width", 90.0 + rm * 55.0)
 
-        # Slapback
-        self.set_param(10, "dm", 1.0)
-        self.set_param(10, "dry", 0.0)
-        self.set_param(10, "wet", 0.0 if sb <= 0.0 else db(-30.0 + sb * 0.22))
+        # Stereo Haas Slapback (11: 10_Send_Slapback)
+        self.set_param(11, "dm", 1.0)
+        self.set_param(11, "dry", 0.0)
+        self.set_param(11, "dt0", 84.0 + rm * 22.0)
+        self.set_param(11, "dt1", 108.0 + rm * 28.0)
+        self.set_param(11, "wet", 0.0 if sb <= 0.0 else db(-33.0 + sb * 0.22))
 
-        # Auto-Tune
-        self.set_param(1, "corr", at)
-        self.set_param(1, "scale", float(sc))
-        self.set_param(1, "filter", 0.02 + sp * 0.38)
-        self.set_param(1, "fastmode", 1.0 if sp <= 0.15 else 0.0)
+        # Auto-Tune (2: 2_AutoTune, fat1#scales) + zero-latency true bypass when corr == 0
+        # - fastmode stays 0: per fat1.ttl, fastmode=1 lets initial attacks pass uncorrected.
+        # - filter is logarithmic [0.02 Fast .. 0.50 Slow]: exponential mapping makes 0-30% tight.
+        # - bias [0.0..1.0] resists leaving current note; lower bias locks cleanly to scale notes.
+        self.set_param(2, "mode", 0.0)
+        self.set_param(2, "corr", at)
+        self.set_param(2, "scale", float(sc))
+        self.set_param(2, "filter", 0.02 * (25.0 ** sp))
+        self.set_param(2, "bias", 0.0 + sp * 0.55)
+        self.set_param(2, "fastmode", 0.0)
+        self.set_autotune_inline(at > 0.0)
+
+    def read_meters(self) -> dict:
+        def gr_db(pid: int, sym: str) -> float:
+            rlm = self.read_out_param(pid, sym, 1.0)
+            if rlm >= 0.999 or rlm <= 0.0:
+                return 0.0
+            return round(min(48.0, -20.0 * math.log10(max(rlm, 1e-6))), 2)
+
+        in_lin = self.read_out_param(1, "ilm", 0.0)
+        if in_lin <= 0.0:
+            in_lin = float(self.host.get_input_peak_value(0, True))
+        in_db = round(lin_to_db(in_lin), 2)
+
+        if self.bypass:
+            return {
+                "in_db": in_db,
+                "gate_gr": 0.0,
+                "deess_gr": 0.0,
+                "comp_gr": 0.0,
+                "lim_gr": 0.0,
+                "out_db": in_db,
+                "pitch_err_cents": 0.0,
+                "pitch_corr_cents": 0.0,
+                "scale": int(self.state["values"].get("scale", 0)),
+            }
+
+        gate_on = float(self.state["values"].get("gate", 0.0)) > 0.0
+        gate_gr = gr_db(1, "rlm") if gate_on else 0.0
+        deess_gr = max(gr_db(3, "rlm_1"), gr_db(8, "rlm_1"))
+        comp_gr = round(gr_db(4, "rlm") + gr_db(5, "rlm"), 2)
+        lim_gr = max(gr_db(12, "grlm_l"), gr_db(12, "grlm_r"))
+        out_lin = max(
+            self.read_out_param(12, "olm_l", 0.0),
+            self.read_out_param(12, "olm_r", 0.0),
+        )
+        out_db = round(lin_to_db(out_lin), 2)
+
+        pitch_err_cents = 0.0
+        pitch_corr_cents = 0.0
+        if self.autotune_inline:
+            pitch_err_cents = round(clamp(self.read_out_param(2, "error", 0.0), -1.0, 1.0) * 100.0, 1)
+            pitch_corr_cents = round(clamp(self.read_out_param(2, "bend", 0.0), -1.0, 1.0) * 100.0, 1)
+
+        return {
+            "in_db": in_db,
+            "gate_gr": gate_gr,
+            "deess_gr": deess_gr,
+            "comp_gr": comp_gr,
+            "lim_gr": lim_gr,
+            "out_db": out_db,
+            "pitch_err_cents": pitch_err_cents,
+            "pitch_corr_cents": pitch_corr_cents,
+            "scale": int(self.state["values"].get("scale", 0)),
+        }
+
+    def _state_reply(self, ok: bool = True, **extra) -> dict:
+        with self._link_lock:
+            linked = self.link_ok
+            mics = list(self.linked_mics)
+        rep = {
+            "ok": ok,
+            "state": self.state,
+            "presets": self.presets,
+            "bypass": self.bypass,
+            "autotune_inline": self.autotune_inline,
+            "linked": linked,
+            "mic_ports": mics,
+        }
+        rep.update(extra)
+        return rep
+
+    def _flush_dirty_state(self) -> None:
+        if self._state_dirty:
+            save_state(self.state)
+            self._state_dirty = False
+
+    def _reconcile_pw_links(self) -> None:
+        try:
+            out_raw = subprocess.check_output(["pw-link", "-o"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+            in_raw = subprocess.check_output(["pw-link", "-i"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+            links_raw = subprocess.check_output(["pw-link", "-l"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+        except Exception:
+            with self._link_lock:
+                self.link_ok = False
+                self.linked_mics = []
+            return
+
+        out_ports = [line.strip() for line in out_raw.splitlines() if line.strip()]
+        in_ports = [line.strip() for line in in_raw.splitlines() if line.strip()]
+
+        def pick(ports: list[str], pat: str, exclude_midi: bool = False) -> str:
+            rx = re.compile(pat)
+            for p in ports:
+                if exclude_midi and "midi" in p.lower():
+                    continue
+                if rx.match(p):
+                    return p
+            return ""
+
+        carla_in1 = pick(in_ports, r"^(VocalChain|Carla)[^:]*:(audio-in1|input_1|in_1|Audio Input:Left)$")
+        if not carla_in1:
+            carla_in1 = pick(in_ports, r"^(VocalChain|Carla)[^:]*:", exclude_midi=True)
+
+        carla_out1 = pick(out_ports, r"^(VocalChain|Carla)[^:]*:(audio-out1|output_1|out_1|Audio Output:Left)$")
+        carla_out2 = pick(out_ports, r"^(VocalChain|Carla)[^:]*:(audio-out2|output_2|out_2|Audio Output:Right)$")
+        if not carla_out1 or not carla_out2:
+            c_outs = [p for p in out_ports if re.match(r"^(VocalChain|Carla)[^:]*:", p) and "midi" not in p.lower()]
+            carla_out1 = c_outs[0] if len(c_outs) > 0 else ""
+            carla_out2 = c_outs[1] if len(c_outs) > 1 else ""
+
+        mic_spec, cable = read_target_env()
+        cable_l = f"{cable}:playback_FL"
+        cable_r = f"{cable}:playback_FR"
+        if not (carla_in1 and carla_out1 and carla_out2 and cable_l in in_ports and cable_r in in_ports):
+            with self._link_lock:
+                self.link_ok = False
+                self.linked_mics = []
+            return
+
+        ch = self.state.get("input_channel", "mix")
+        mic_ports = resolve_pw_mic_ports(out_ports, mic_spec, ch)
+        if not mic_ports:
+            with self._link_lock:
+                self.link_ok = False
+                self.linked_mics = []
+            return
+
+        desired = {(mp, carla_in1) for mp in mic_ports} | {(carla_out1, cable_l), (carla_out2, cable_r)}
+
+        cur_links: set[tuple[str, str]] = set()
+        cur_port = None
+        for raw in links_raw.splitlines():
+            if not raw.strip():
+                continue
+            if not raw.startswith((" ", "\t")):
+                cur_port = raw.strip()
+            elif cur_port:
+                s = raw.strip()
+                if s.startswith("|-> "):
+                    pair = (cur_port, s[4:].strip())
+                elif s.startswith("|<- "):
+                    pair = (s[4:].strip(), cur_port)
+                else:
+                    continue
+                if pair[0].startswith("VocalChain") or pair[1].startswith("VocalChain"):
+                    cur_links.add(pair)
+
+        if cur_links != desired:
+            for src, dst in cur_links - desired:
+                subprocess.run(["pw-link", "-d", src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+            for src, dst in desired - cur_links:
+                subprocess.run(["pw-link", src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+
+        with self._link_lock:
+            self.link_ok = True
+            self.linked_mics = mic_ports
+
+    def _link_loop(self) -> None:
+        while self.running:
+            try:
+                self._reconcile_pw_links()
+            except Exception:
+                pass
+            self._link_wake.wait(2.0)
+            self._link_wake.clear()
 
     def handle_request(self, req: dict) -> dict:
         cmd = req.get("cmd", "")
         if cmd == "get":
-            return {"ok": True, "state": self.state, "presets": PRESETS}
+            return self._state_reply()
+        if cmd == "meters":
+            with self._link_lock:
+                linked = self.link_ok
+                mics = list(self.linked_mics)
+            return {
+                "ok": True,
+                "bypass": self.bypass,
+                "autotune_inline": self.autotune_inline,
+                "input_channel": self.state.get("input_channel", "mix"),
+                "linked": linked,
+                "mic_ports": mics,
+                "meters": self.read_meters(),
+            }
         if cmd == "preset":
             name = str(req.get("name", ""))
-            p = PRESET_BY_NAME.get(name)
-            if p is None:
-                for cand in PRESETS:
-                    if cand["name"].lower() == name.lower():
-                        p = cand
-                        break
+            p = find_preset(name, self.presets)
             if p is None:
                 return {"ok": False, "error": f"Unknown preset: {name}"}
-            self.state = {"preset": p["name"], "values": dict(p["values"])}
+            self.state = apply_preset_to_state(self.state, p)
             self.apply_macros(self.state["values"])
+            self._state_dirty = False
             save_state(self.state)
-            return {"ok": True, "state": self.state, "presets": PRESETS}
+            return self._state_reply()
+        if cmd == "save_preset":
+            name = str(req.get("name", ""))
+            desc = str(req.get("description", ""))
+            try:
+                self.presets, entry = save_custom_preset(self.presets, name, desc, self.state["values"])
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            self.state = apply_preset_to_state(self.state, entry)
+            self._state_dirty = False
+            save_state(self.state)
+            return self._state_reply()
+        if cmd == "delete_preset":
+            name = str(req.get("name", ""))
+            try:
+                self.presets = delete_custom_preset(self.presets, name)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            self.state = normalize_state(self.state, self.presets)
+            self._state_dirty = False
+            save_state(self.state)
+            return self._state_reply()
         if cmd == "set":
             vals = dict(self.state["values"])
             incoming = req.get("values") or {}
@@ -648,18 +1425,39 @@ class VocalDaemon:
                 if not math.isfinite(fv):
                     return {"ok": False, "error": f"Non-finite value for {k}"}
                 vals[k] = fv
-            self.state = normalize_state({"preset": "Custom", "values": vals})
+            self.state = normalize_state(
+                {"preset": "Custom", "input_channel": self.state.get("input_channel", "mix"), "values": vals},
+                self.presets,
+            )
             self.apply_macros(self.state["values"])
+            self._state_dirty = True
+            self._dirty_at = time.monotonic()
+            return self._state_reply()
+        if cmd == "bypass":
+            en = bool(req.get("enabled", False))
+            self.set_bypass(en)
+            return self._state_reply()
+        if cmd == "set_channel":
+            ch = str(req.get("channel", "")).strip().lower()
+            if ch not in VALID_CHANNELS:
+                return {"ok": False, "error": f"Invalid channel: {ch}"}
+            self.state["input_channel"] = ch
+            self._state_dirty = False
             save_state(self.state)
-            return {"ok": True, "state": self.state, "presets": PRESETS}
+            self._link_wake.set()
+            return self._state_reply()
+        if cmd == "relink":
+            self._link_wake.set()
+            return self._state_reply()
         if cmd == "reset":
+            self.set_bypass(False)
             self.state = default_state()
             self.apply_macros(self.state["values"])
+            self._state_dirty = False
             save_state(self.state)
-            return {"ok": True, "state": self.state, "presets": PRESETS}
+            self._link_wake.set()
+            return self._state_reply()
         if cmd == "save_carxp":
-            # Always write strictly inside cfg_dir()/vocal-chain.carxp so no
-            # client can overwrite arbitrary paths.
             path = os.path.join(cfg_dir(), "vocal-chain.carxp")
             os.makedirs(os.path.dirname(path), exist_ok=True)
             if not self.host.save_project(path):
@@ -668,6 +1466,7 @@ class VocalDaemon:
             return {"ok": True}
         if cmd == "quit":
             self.running = False
+            self._link_wake.set()
             return {"ok": True}
         return {"ok": False, "error": f"Unknown command: {cmd}"}
 
@@ -699,14 +1498,20 @@ class VocalDaemon:
 
         def stop_sig(_signo, _frame):
             self.running = False
+            self._link_wake.set()
 
         signal.signal(signal.SIGTERM, stop_sig)
         signal.signal(signal.SIGINT, stop_sig)
 
         try:
             self.start_engine()
+            if not self._disable_link_watcher:
+                self._link_thread = threading.Thread(target=self._link_loop, daemon=True, name="pw-link-watcher")
+                self._link_thread.start()
             while self.running:
                 self.host.engine_idle()
+                if self._state_dirty and (time.monotonic() - self._dirty_at) >= 0.4:
+                    self._flush_dirty_state()
                 readable, _, _ = select.select([srv], [], [], 0.015)
                 if not readable:
                     continue
@@ -739,6 +1544,14 @@ class VocalDaemon:
                 finally:
                     conn.close()
         finally:
+            self.running = False
+            self._link_wake.set()
+            if self._link_thread is not None:
+                self._link_thread.join(timeout=1.5)
+            try:
+                self._flush_dirty_state()
+            except Exception:
+                pass
             try:
                 srv.close()
             except Exception:

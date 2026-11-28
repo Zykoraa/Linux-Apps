@@ -49,7 +49,7 @@ RecorderWidget::RecorderWidget(Shared* shm, QWidget* parent)
     root->addLayout(g, 1);
 
     {
-        auto* title = makeLabel("RECORDER", "caption", Qt::AlignLeft | Qt::AlignVCenter);
+        auto* title = makeLabel("TRANSPORT", "secTitle", Qt::AlignLeft | Qt::AlignVCenter);
         g->addWidget(title, 0, 0, 2, 1);
     }
 

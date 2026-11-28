@@ -41,7 +41,7 @@
       <li>Headphone corrections for around 8850 models from the AutoEq
           database, searchable by name</li>
       <li>Three standalone virtual cables, a recorder, an 8x8 VBAN network
-          audio bridge, presets, undo and redo, and ten colour themes</li>
+          audio bridge, presets, undo and redo, and fourteen colour themes</li>
       <li>A calibration wizard that records your voice, measures its pitch,
           works out the shift and plays it back so you can judge it</li>
     </ul>
@@ -114,6 +114,18 @@
   </recommends>
 
   <releases>
+    <release version="0.4.0" date="2026-11-28">
+      <description>
+        <p>
+          Living Flow Stage interface with frosted translucent cards, 60 FPS
+          audio-reactive liquid fader bars, non-overlapping bezier routing
+          ribbons with drag-to-patch cables, a 64-bin live FFT spectrum with
+          selectable input/output monitoring, an integrated LV2 Vocal Studio
+          rack powered by bb-vocal-daemon, and fourteen live-switchable dark
+          and light themes.
+        </p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-10-05">
       <description>
         <p>

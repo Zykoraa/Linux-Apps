@@ -23,6 +23,7 @@ CLIENT_PREFIX="VocalChain"
 
 ARG_MIC=""
 ARG_CABLE=""
+ARG_CHANNEL=""
 POS_ARGS=()
 
 find_daemon() {
@@ -107,6 +108,7 @@ find_carla_pid() {
 load_env() {
     BB_VOCAL_MIC=""
     BB_VOCAL_CABLE="bb_cable2"
+    BB_VOCAL_CHANNEL=""
     if [[ -f "$ENVFILE" ]]; then
         local line key val
         while IFS= read -r line || [[ -n "$line" ]]; do
@@ -120,10 +122,22 @@ load_env() {
             fi
             [[ "$val" != *$'\n'* ]] || continue
             case "$key" in
-                BB_VOCAL_MIC)   BB_VOCAL_MIC="$val" ;;
-                BB_VOCAL_CABLE) [[ -n "$val" ]] && BB_VOCAL_CABLE="$val" ;;
+                BB_VOCAL_MIC)     BB_VOCAL_MIC="$val" ;;
+                BB_VOCAL_CABLE)   [[ -n "$val" ]] && BB_VOCAL_CABLE="$val" ;;
+                BB_VOCAL_CHANNEL) [[ -n "$val" ]] && BB_VOCAL_CHANNEL="$val" ;;
             esac
         done < "$ENVFILE"
+    fi
+    if [[ -z "$BB_VOCAL_CHANNEL" && -f "$CFG_DIR/vocal-state.json" ]]; then
+        BB_VOCAL_CHANNEL="$(python3 - "$CFG_DIR/vocal-state.json" <<'PYEOF'
+import json, sys
+try:
+    ch = str(json.load(open(sys.argv[1])).get("input_channel", "mix")).strip().lower()
+    print(ch if ch in ("mix", "left", "right") else "mix")
+except Exception:
+    print("mix")
+PYEOF
+)"
     fi
     if [[ -n "$ARG_MIC" && "$ARG_MIC" != cable:* ]]; then
         BB_VOCAL_MIC="$ARG_MIC"
@@ -131,7 +145,11 @@ load_env() {
     if [[ -n "$ARG_CABLE" ]]; then
         BB_VOCAL_CABLE="$ARG_CABLE"
     fi
+    if [[ -n "$ARG_CHANNEL" ]]; then
+        BB_VOCAL_CHANNEL="$ARG_CHANNEL"
+    fi
     : "${BB_VOCAL_CABLE:=bb_cable2}"
+    : "${BB_VOCAL_CHANNEL:=mix}"
 }
 
 save_env() {
@@ -140,7 +158,35 @@ save_env() {
     {
         printf 'BB_VOCAL_MIC=%s\n' "${BB_VOCAL_MIC:-}"
         printf 'BB_VOCAL_CABLE=%s\n' "${BB_VOCAL_CABLE:-bb_cable2}"
+        printf 'BB_VOCAL_CHANNEL=%s\n' "${BB_VOCAL_CHANNEL:-mix}"
     } > "$ENVFILE"
+}
+
+filter_channel_ports() {
+    local ch="${BB_VOCAL_CHANNEL:-mix}"
+    local ports_raw="${1:-}"
+    python3 - "$ch" "$ports_raw" <<'PYEOF'
+import sys
+ch = (sys.argv[1] or "mix").strip().lower()
+ports = [l.strip() for l in sys.argv[2].splitlines() if l.strip()]
+if not ports:
+    sys.exit(1)
+if ch == "left":
+    for p in ports:
+        if p.endswith("_FL") or p.endswith("_MONO") or p.endswith("_AUX0"):
+            print(p)
+            sys.exit(0)
+    print(ports[0])
+elif ch == "right":
+    for p in ports:
+        if p.endswith("_FR") or p.endswith("_AUX1"):
+            print(p)
+            sys.exit(0)
+    print(ports[1] if len(ports) >= 2 else ports[0])
+else:
+    for p in ports:
+        print(p)
+PYEOF
 }
 
 resolve_mic_ports() {
@@ -171,7 +217,7 @@ resolve_mic_ports() {
                 cap_ports="$(grep -F "${node}:" <<<"$out_ports" | grep -v ':monitor_' || true)"
             fi
             if [[ -n "$cap_ports" ]]; then
-                printf '%s\n' "$cap_ports"
+                filter_channel_ports "$cap_ports"
                 return 0
             fi
         fi
@@ -180,8 +226,12 @@ resolve_mic_ports() {
     local first_node
     first_node="$(grep -E '^alsa_input\..*:capture_' <<<"$out_ports" | head -n 1 | cut -d: -f1 || true)"
     if [[ -n "$first_node" ]]; then
-        grep -F "${first_node}:capture_" <<<"$out_ports"
-        return 0
+        local cap_ports
+        cap_ports="$(grep -F "${first_node}:capture_" <<<"$out_ports" || true)"
+        if [[ -n "$cap_ports" ]]; then
+            filter_channel_ports "$cap_ports"
+            return 0
+        fi
     fi
     return 1
 }
@@ -414,6 +464,10 @@ cmd_start() {
         return 1
     fi
 
+    if [[ -n "$ARG_CHANNEL" ]]; then
+        "$daemon" --channel-offline "$ARG_CHANNEL" >/dev/null
+    fi
+
     stop_non_service
 
     if unit_exists; then
@@ -579,6 +633,103 @@ cmd_status() {
     [[ "$state" == "running" ]]
 }
 
+cmd_channel() {
+    local ch="${POS_ARGS[0]:-}"
+    if [[ -z "$ch" ]]; then
+        echo "Usage: bb-vocal-chain channel <mix|left|right>" >&2
+        return 1
+    fi
+    ch="${ch,,}"
+    case "$ch" in
+        mix|left|right) ;;
+        *)
+            echo "Invalid channel '$ch' (expected mix|left|right)" >&2
+            return 1
+            ;;
+    esac
+    ARG_CHANNEL="$ch"
+    load_env
+    save_env
+    local payload rc=0
+    payload="$(python3 -c 'import json,sys; print(json.dumps({"cmd":"set_channel","channel":sys.argv[1]}))' "$ch")"
+    sock_request "$payload" || rc=$?
+    if (( rc == 0 )); then
+        link_ports >/dev/null 2>&1 || true
+        return 0
+    elif (( rc == 1 )); then
+        return 1
+    fi
+    local daemon
+    if ! daemon="$(find_daemon)"; then
+        echo "bb-vocal-chain: bb-vocal-daemon not found" >&2
+        return 1
+    fi
+    "$daemon" --channel-offline "$ch"
+}
+
+cmd_bypass() {
+    local arg="${POS_ARGS[0]:-}"
+    local en=""
+    case "${arg,,}" in
+        on|1|true|yes|dry)   en="true" ;;
+        off|0|false|no|wet)  en="false" ;;
+        *)
+            echo "Usage: bb-vocal-chain bypass <on|off>" >&2
+            return 1
+            ;;
+    esac
+    sock_request "{\"cmd\":\"bypass\",\"enabled\":$en}"
+}
+
+cmd_meters() {
+    sock_request '{"cmd":"meters"}'
+}
+
+cmd_save_preset() {
+    local name="${POS_ARGS[0]:-}"
+    local desc="${POS_ARGS[1]:-}"
+    if [[ -z "$name" ]]; then
+        echo "Usage: bb-vocal-chain save-preset <name> [description]" >&2
+        return 1
+    fi
+    local payload rc=0
+    payload="$(python3 -c 'import json,sys; print(json.dumps({"cmd":"save_preset","name":sys.argv[1],"description":sys.argv[2]}))' "$name" "$desc")"
+    sock_request "$payload" || rc=$?
+    if (( rc == 0 )); then
+        return 0
+    elif (( rc == 1 )); then
+        return 1
+    fi
+    local daemon
+    if ! daemon="$(find_daemon)"; then
+        echo "bb-vocal-chain: bb-vocal-daemon not found" >&2
+        return 1
+    fi
+    "$daemon" --save-preset-offline "$name" "$desc"
+}
+
+cmd_delete_preset() {
+    local name="${POS_ARGS[0]:-}"
+    if [[ -z "$name" ]]; then
+        echo "Usage: bb-vocal-chain delete-preset <name>" >&2
+        return 1
+    fi
+    local payload rc=0
+    payload="$(python3 -c 'import json,sys; print(json.dumps({"cmd":"delete_preset","name":sys.argv[1]}))' "$name")"
+    sock_request "$payload" || rc=$?
+    if (( rc == 0 )); then
+        return 0
+    elif (( rc == 1 )); then
+        return 1
+    fi
+    local daemon
+    if ! daemon="$(find_daemon)"; then
+        echo "bb-vocal-chain: bb-vocal-daemon not found" >&2
+        return 1
+    fi
+    "$daemon" --delete-preset-offline "$name"
+}
+
 cmd_reset() {
     local tpl
     if tpl="$(find_template)"; then
@@ -613,6 +764,20 @@ parse_opts() {
                 ARG_CABLE="$2"
                 shift 2
                 ;;
+            --channel)
+                if (( $# < 2 )); then
+                    echo "bb-vocal-chain: --channel requires an argument" >&2
+                    exit 2
+                fi
+                case "${2,,}" in
+                    mix|left|right) ARG_CHANNEL="${2,,}" ;;
+                    *)
+                        echo "bb-vocal-chain: invalid --channel '$2' (expected mix|left|right)" >&2
+                        exit 2
+                        ;;
+                esac
+                shift 2
+                ;;
             *)
                 POS_ARGS+=("$1")
                 shift
@@ -626,20 +791,25 @@ shift || true
 parse_opts "$@"
 
 case "$SUBCMD" in
-    run-headless) cmd_run_headless ;;
-    start)        cmd_start ;;
-    gui)          cmd_gui ;;
-    stop)         cmd_stop ;;
-    status)       cmd_status ;;
-    relink)       load_env; save_env; link_ports ;;
-    presets)      cmd_presets ;;
-    get)          cmd_get ;;
-    preset)       cmd_preset ;;
-    set)          cmd_set ;;
-    reset)        cmd_reset ;;
+    run-headless)  cmd_run_headless ;;
+    start)         cmd_start ;;
+    gui)           cmd_gui ;;
+    stop)          cmd_stop ;;
+    status)        cmd_status ;;
+    relink)        load_env; save_env; sock_request '{"cmd":"relink"}' >/dev/null 2>&1 || true; link_ports ;;
+    channel)       cmd_channel ;;
+    bypass)        cmd_bypass ;;
+    meters)        cmd_meters ;;
+    presets)       cmd_presets ;;
+    get)           cmd_get ;;
+    preset)        cmd_preset ;;
+    save-preset)   cmd_save_preset ;;
+    delete-preset) cmd_delete_preset ;;
+    set)           cmd_set ;;
+    reset)         cmd_reset ;;
     -h|--help|help)
         cat <<EOF
-Usage: bb-vocal-chain <start|gui|stop|status|relink|presets|get|preset|set|reset> [--mic <node>] [--cable <sink>]
+Usage: bb-vocal-chain <start|gui|stop|status|relink|channel|bypass|meters|presets|get|preset|save-preset|delete-preset|set|reset> [--mic <node>] [--cable <sink>] [--channel <mix|left|right>]
 EOF
         ;;
     *)

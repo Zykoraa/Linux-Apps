@@ -43,8 +43,8 @@ void ReductionBar::paintEvent(QPaintEvent*)
     // On a card, `well` is a visible recess; it used to be panelAlt on bare
     // window colour at 1.02:1, which made three live engine measurements
     // legible nowhere.
-    const QRectF r = rect().adjusted(0, 0, 0, 0);
-    p.setPen(Qt::NoPen);
+    const QRectF r = rect().adjusted(0.5, 0.5, -0.5, -0.5);
+    p.setPen(QPen(bbcolor::mix(t.border, t.panel, 0.4), 1.0));
     p.setBrush(t.well);
     p.drawRoundedRect(r, bbui::radWell(), bbui::radWell());
 
@@ -52,6 +52,7 @@ void ReductionBar::paintEvent(QPaintEvent*)
     // Reduction grows from the right, the way a gain-reduction meter reads.
     const QColor col = m_kind == Gate ? t.mono : (m_kind == Comp ? t.solo : t.eqOn);
     const double w = r.width() * m_amount;
+    p.setPen(Qt::NoPen);
     p.setBrush(col);
     p.drawRoundedRect(QRectF(r.right() - w, r.top(), w, r.height()),
                       bbui::radWell(), bbui::radWell());
@@ -329,13 +330,12 @@ void LevelMeter::paintEvent(QPaintEvent*)
             p.setFont(f);
             const int ip = int(std::lround(hp));
             const QString txt = ip > 0 ? "+" + QString::number(ip) : QString::number(ip);
-            const QRect box(0, top + (m_clipped ? bbui::px(7) : 1), w, bbui::px(11));
-            // The halo is the trough colour, not black: a black outline on a
-            // light theme reads as a smudge rather than a number.
-            p.setPen(m_haloCol);
-            for (int dx = -1; dx <= 1; ++dx)
-                for (int dy = -1; dy <= 1; ++dy)
-                    if (dx || dy) p.drawText(box.translated(dx, dy), Qt::AlignCenter, txt);
+            const QRect box(1, top + (m_clipped ? bbui::px(7) : 2), w - 2, bbui::px(11));
+            QColor pillBg = t.well;
+            pillBg.setAlpha(210);
+            p.setPen(Qt::NoPen);
+            p.setBrush(pillBg);
+            p.drawRoundedRect(box, 2, 2);
             p.setPen(hp >= -0.5f ? t.meterPeak : m_textCol);
             p.drawText(box, Qt::AlignCenter, txt);
         }
@@ -380,27 +380,51 @@ void EqThumb::paintEvent(QPaintEvent*)
     p.setBrush(t.well);
     p.drawRoundedRect(r, bbui::radWell(), bbui::radWell());
 
-    // +/-15 dB, with a unity line: the same range the editor opens at.
+    // +/-15 dB, with logarithmic frequency grid + 0 dB unity line
     constexpr double kSpan = 15.0;
     auto yFor = [&](double db) {
         return r.center().y() - qBound(-kSpan, db, kSpan) / kSpan * (r.height() / 2 - 2);
     };
-    p.setPen(QPen(bbcolor::mix(t.well, t.text, 0.22), 1.0));
-    p.drawLine(QPointF(r.left() + 2, yFor(0)), QPointF(r.right() - 2, yFor(0)));
+    const double y0 = yFor(0);
+    p.setPen(QPen(bbcolor::mix(t.well, t.text, 0.14), 1.0));
+    for (double fHz : { 100.0, 1000.0, 10000.0 }) {
+        const double fx = r.left() + r.width() * (std::log10(fHz / 20.0) / 3.0);
+        p.drawLine(QPointF(fx, r.top() + 2), QPointF(fx, r.bottom() - 2));
+    }
+    p.setPen(QPen(bbcolor::mix(t.well, t.text, 0.24), 1.0));
+    p.drawLine(QPointF(r.left() + 2, y0), QPointF(r.right() - 2, y0));
 
     if (m_db.size() >= 2) {
         QPainterPath path;
+        QPainterPath fillPath;
         for (int i = 0; i < m_db.size(); ++i) {
             const double x = r.left() + r.width() * double(i) / (m_db.size() - 1);
             const double y = yFor(m_db.at(i));
-            if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
+            if (i == 0) {
+                path.moveTo(x, y);
+                fillPath.moveTo(x, y0);
+                fillPath.lineTo(x, y);
+            } else {
+                path.lineTo(x, y);
+                fillPath.lineTo(x, y);
+            }
         }
-        // A bypassed block still shows its shape, so you can see what turning it
-        // on would do - just not as though it were doing it. Dashed rather than
-        // faded: fading it to 0.62 toward the trough made it a smudge in every
-        // theme, where a dashed line at full contrast reads as a line that is
-        // deliberately not in circuit.
-        QPen pen(m_on ? t.eqOn : bbcolor::ensureContrast(t.eqOn, t.well, 2.4), 1.6);
+        fillPath.lineTo(r.right(), y0);
+        fillPath.closeSubpath();
+
+        QColor fillTop = m_on ? t.eqOn : bbcolor::mix(t.eqOn, t.well, 0.5);
+        fillTop.setAlpha(m_on ? 72 : 24);
+        QColor fillBot = fillTop;
+        fillBot.setAlpha(10);
+        QLinearGradient fg(r.topLeft(), r.bottomLeft());
+        fg.setColorAt(0.0, fillTop);
+        fg.setColorAt(0.5, fillBot);
+        fg.setColorAt(1.0, fillTop);
+        p.setPen(Qt::NoPen);
+        p.setBrush(fg);
+        p.drawPath(fillPath);
+
+        QPen pen(m_on ? t.eqOn : bbcolor::ensureContrast(t.eqOn, t.well, 2.4), 1.7);
         if (!m_on) { pen.setStyle(Qt::DashLine); pen.setDashPattern({ 4, 3 }); }
         p.setPen(pen);
         p.setBrush(Qt::NoBrush);

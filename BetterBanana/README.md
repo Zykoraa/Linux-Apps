@@ -44,7 +44,7 @@ Ten colour themes ship with it; Catppuccin Latte is the light one.
 - Per-application routing that survives the app restarting
 - Strip settings that follow a microphone from device to device, when you ask
 - Opens the mic-gain analyzer on any strip or bus, straight from the menu
-- Recorder, 8×8 VBAN network audio, presets, 10 colour themes
+- Recorder, 8×8 VBAN network audio, presets, 14 colour themes
 
 ## Install
 
@@ -70,7 +70,7 @@ Cable), and set your chat app's microphone to **BetterBanana Out B1**.
 
 ## Getting it onto another Linux machine
 
-    make dist        # -> betterbanana-0.3.1.tar.gz, self-contained source
+    make dist        # -> betterbanana-0.4.0.tar.gz, self-contained source
 
 Copy that tarball over. Nothing in it is tied to this machine: the build asks Qt
 where its `moc` lives rather than hardcoding a path, and `make check-deps` runs
@@ -86,7 +86,7 @@ engine with `systemctl --user enable --now betterbanana-engine`.
 
 **Any other distribution** — build and install into your home directory:
 
-    tar xzf betterbanana-0.3.1.tar.gz && cd betterbanana-0.3.1
+    tar xzf betterbanana-0.4.0.tar.gz && cd betterbanana-0.4.0
     make && make gui && make install
 
 Dependencies:

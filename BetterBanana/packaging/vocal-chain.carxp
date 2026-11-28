@@ -729,6 +729,299 @@
  <Plugin>
   <Info>
    <Type>LV2</Type>
+   <Name>1b_Noise_Gate</Name>
+   <URI>http://lsp-plug.in/plugins/lv2/expander_mono</URI>
+  </Info>
+
+  <Data>
+   <Active>Yes</Active>
+   <ControlChannel>1</ControlChannel>
+   <Options>0x1</Options>
+
+   <Parameter>
+    <Index>0</Index>
+    <Name>Show pre-mix overlay</Name>
+    <Symbol>showpmx</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>1</Index>
+    <Name>Input to Link mix</Name>
+    <Symbol>in2lk</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>2</Index>
+    <Name>Link to Input mix</Name>
+    <Symbol>lk2in</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>3</Index>
+    <Name>Link to Sidechain mix</Name>
+    <Symbol>lk2sc</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>4</Index>
+    <Name>Enabled</Name>
+    <Symbol>enabled</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>5</Index>
+    <Name>Input gain</Name>
+    <Symbol>g_in</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>6</Index>
+    <Name>Output gain</Name>
+    <Symbol>g_out</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>7</Index>
+    <Name>Show mix overlay</Name>
+    <Symbol>showmx</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>8</Index>
+    <Name>Show sidechain overlay</Name>
+    <Symbol>showsc</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>9</Index>
+    <Name>Pause graph analysis</Name>
+    <Symbol>pause</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>10</Index>
+    <Name>Clear graph analysis</Name>
+    <Symbol>clear</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>11</Index>
+    <Name>Sidechain input</Name>
+    <Symbol>sci</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>12</Index>
+    <Name>Sidechain mode</Name>
+    <Symbol>scm</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>13</Index>
+    <Name>Sidechain lookahead</Name>
+    <Symbol>sla</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>14</Index>
+    <Name>Sidechain listen</Name>
+    <Symbol>scl</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>15</Index>
+    <Name>Sidechain reactivity</Name>
+    <Symbol>scr</Symbol>
+    <Value>10</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>16</Index>
+    <Name>Sidechain preamp</Name>
+    <Symbol>scp</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>17</Index>
+    <Name>High-pass filter mode</Name>
+    <Symbol>shpm</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>18</Index>
+    <Name>High-pass filter frequency</Name>
+    <Symbol>shpf</Symbol>
+    <Value>120</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>19</Index>
+    <Name>Low-pass filter mode</Name>
+    <Symbol>slpm</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>20</Index>
+    <Name>Low-pass filter frequency</Name>
+    <Symbol>slpf</Symbol>
+    <Value>20000</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>21</Index>
+    <Name>Expander mode</Name>
+    <Symbol>em</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>22</Index>
+    <Name>Attack threshold</Name>
+    <Symbol>al</Symbol>
+    <Value>0.0029853826854378</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>23</Index>
+    <Name>Attack time</Name>
+    <Symbol>at</Symbol>
+    <Value>4</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>24</Index>
+    <Name>Release threshold</Name>
+    <Symbol>rrl</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>25</Index>
+    <Name>Release time</Name>
+    <Symbol>rt</Symbol>
+    <Value>160</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>26</Index>
+    <Name>Hold time</Name>
+    <Symbol>hold</Symbol>
+    <Value>45</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>27</Index>
+    <Name>Ratio</Name>
+    <Symbol>er</Symbol>
+    <Value>2.29999995231628</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>28</Index>
+    <Name>Knee</Name>
+    <Symbol>kn</Symbol>
+    <Value>0.501187205314636</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>29</Index>
+    <Name>Makeup gain</Name>
+    <Symbol>mk</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>30</Index>
+    <Name>Dry gain</Name>
+    <Symbol>cdr</Symbol>
+    <Value>0</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>31</Index>
+    <Name>Wet gain</Name>
+    <Symbol>cwt</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>32</Index>
+    <Name>Dry/Wet balance</Name>
+    <Symbol>cdw</Symbol>
+    <Value>100</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>34</Index>
+    <Name>Sidechain level visibility</Name>
+    <Symbol>slv</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>35</Index>
+    <Name>Envelope level visibility</Name>
+    <Symbol>elv</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>36</Index>
+    <Name>Gain reduction visibility</Name>
+    <Symbol>grv</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>37</Index>
+    <Name>Input level visibility</Name>
+    <Symbol>ilv</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <Parameter>
+    <Index>38</Index>
+    <Name>Output level visibility</Name>
+    <Symbol>olv</Symbol>
+    <Value>1</Value>
+   </Parameter>
+
+   <CustomData>
+    <Type>http://lv2plug.in/ns/ext/atom#String</Type>
+    <Key>http://lsp-plug.in/plugins/lv2/expander_mono/ports#link</Key>
+    <Value />
+   </CustomData>
+
+   <CustomData>
+    <Type>http://lv2plug.in/ns/ext/atom#Object</Type>
+    <Key>http://lsp-plug.in/plugins/lv2/expander_mono/preset_state</Key>
+    <Value>AAAAAFUAAABWAAAAAAAAAAEAAAARAAAAAAAAAAAAAABXAAAAAAAAAAQAAAAHAAAAAAAAAAAAAABYAAAAAAAAAAQAAAAHAAAAAAAAAAAAAAA=</Value>
+   </CustomData>
+  </Data>
+ </Plugin>
+
+ 
+ <Plugin>
+  <Info>
+   <Type>LV2</Type>
    <Name>2_AutoTune</Name>
    <URI>http://gareus.org/oss/lv2/fat1#scales</URI>
   </Info>
@@ -763,14 +1056,14 @@
     <Index>3</Index>
     <Name>Bias</Name>
     <Symbol>bias</Symbol>
-    <Value>0.5</Value>
+    <Value>0.150000005960464</Value>
    </Parameter>
 
    <Parameter>
     <Index>4</Index>
     <Name>Filter</Name>
     <Symbol>filter</Symbol>
-    <Value>0.100000001490116</Value>
+    <Value>0.0500000007450581</Value>
    </Parameter>
 
    <Parameter>
@@ -981,7 +1274,7 @@
     <Index>24</Index>
     <Name>Split frequency 3</Name>
     <Symbol>sf_2</Symbol>
-    <Value>100</Value>
+    <Value>9500</Value>
    </Parameter>
 
    <Parameter>
@@ -1464,7 +1757,7 @@
     <Index>97</Index>
     <Name>Compressor enable 3</Name>
     <Symbol>ce_2</Symbol>
-    <Value>1</Value>
+    <Value>0</Value>
    </Parameter>
 
    <Parameter>
@@ -3932,7 +4225,7 @@
     <Index>24</Index>
     <Name>Split frequency 3</Name>
     <Symbol>sf_2</Symbol>
-    <Value>100</Value>
+    <Value>10000</Value>
    </Parameter>
 
    <Parameter>
@@ -4415,7 +4708,7 @@
     <Index>97</Index>
     <Name>Compressor enable 3</Name>
     <Symbol>ce_2</Symbol>
-    <Value>1</Value>
+    <Value>0</Value>
    </Parameter>
 
    <Parameter>
@@ -6316,14 +6609,14 @@
     <Index>19</Index>
     <Name>Delay 1 left channel panorama</Name>
     <Symbol>pl0</Symbol>
-    <Value>-25</Value>
+    <Value>-65</Value>
    </Parameter>
 
    <Parameter>
     <Index>20</Index>
     <Name>Delay 1 right channel panorama</Name>
     <Symbol>pr0</Symbol>
-    <Value>25</Value>
+    <Value>-20</Value>
    </Parameter>
 
    <Parameter>
@@ -6358,7 +6651,7 @@
     <Index>25</Index>
     <Name>Delay 1 time</Name>
     <Symbol>dt0</Symbol>
-    <Value>105</Value>
+    <Value>92</Value>
    </Parameter>
 
    <Parameter>
@@ -6470,21 +6763,21 @@
     <Index>41</Index>
     <Name>Delay 2 mode</Name>
     <Symbol>dm1</Symbol>
-    <Value>0</Value>
+    <Value>1</Value>
    </Parameter>
 
    <Parameter>
     <Index>42</Index>
     <Name>Delay 2 left channel panorama</Name>
     <Symbol>pl1</Symbol>
-    <Value>-100</Value>
+    <Value>20</Value>
    </Parameter>
 
    <Parameter>
     <Index>43</Index>
     <Name>Delay 2 right channel panorama</Name>
     <Symbol>pr1</Symbol>
-    <Value>100</Value>
+    <Value>65</Value>
    </Parameter>
 
    <Parameter>
@@ -6519,7 +6812,7 @@
     <Index>48</Index>
     <Name>Delay 2 time</Name>
     <Symbol>dt1</Symbol>
-    <Value>0</Value>
+    <Value>118</Value>
    </Parameter>
 
    <Parameter>
@@ -6547,35 +6840,35 @@
     <Index>52</Index>
     <Name>Equalizer 2 on</Name>
     <Symbol>eq1</Symbol>
-    <Value>0</Value>
+    <Value>1</Value>
    </Parameter>
 
    <Parameter>
     <Index>53</Index>
     <Name>Delay 2 low-cut</Name>
     <Symbol>lfc1</Symbol>
-    <Value>0</Value>
+    <Value>1</Value>
    </Parameter>
 
    <Parameter>
     <Index>54</Index>
     <Name>Delay 2 low-cut frequency</Name>
     <Symbol>flc1</Symbol>
-    <Value>100</Value>
+    <Value>350</Value>
    </Parameter>
 
    <Parameter>
     <Index>55</Index>
     <Name>Delay 2 high-cut</Name>
     <Symbol>hfc1</Symbol>
-    <Value>0</Value>
+    <Value>1</Value>
    </Parameter>
 
    <Parameter>
     <Index>56</Index>
     <Name>Delay 2 high-cut frequency</Name>
     <Symbol>fhc1</Symbol>
-    <Value>8000</Value>
+    <Value>4000</Value>
    </Parameter>
 
    <Parameter>
@@ -9154,6 +9447,10 @@
   </Connection>
   <Connection>
    <Source>1_PreEQ_Cleanup:Output</Source>
+   <Target>1b_Noise_Gate:Input</Target>
+  </Connection>
+  <Connection>
+   <Source>1b_Noise_Gate:Output</Source>
    <Target>2_AutoTune:Input</Target>
   </Connection>
   <Connection>

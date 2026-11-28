@@ -5,6 +5,7 @@
 
 #include <QComboBox>
 #include <QEvent>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
@@ -91,6 +92,12 @@ BusWidget::BusWidget(Shared* shm, int index, bool hardware, const QString& title
 
     BusParams& p = m_shm->bus[m_index];
     {
+        auto* eqBay = new QFrame;
+        eqBay->setProperty("role", "bay");
+        auto* eqLay = new QVBoxLayout(eqBay);
+        eqLay->setContentsMargins(bbui::px(5), bbui::px(5), bbui::px(5), bbui::px(5));
+        eqLay->setSpacing(bbui::gapXS());
+
         auto* row = new QHBoxLayout;
         row->setSpacing(bbui::gapXS());
         auto* eqPair = new QHBoxLayout;
@@ -116,12 +123,23 @@ BusWidget::BusWidget(Shared* shm, int index, bool hardware, const QString& title
         connect(m_mono, &QPushButton::toggled, this, [&p](bool b){ p.mono.store(b ? 1 : 0); });
         connect(m_mute, &QPushButton::toggled, this, [&p](bool b){ p.mute.store(b ? 1 : 0); });
         row->addLayout(eqPair, 1); row->addWidget(m_mono, 1);
-        root->addLayout(row);
-        root->addWidget(m_mute);
+        eqLay->addLayout(row);
+        eqLay->addWidget(m_mute);
+
+        m_thumb = new EqThumb;
+        m_thumb->setClickHandler([this] { emit eqEditRequested(m_index); });
+        eqLay->addWidget(m_thumb, 0);
+        root->addWidget(eqBay);
     }
     {
-        auto* row = new QHBoxLayout;
-        row->setSpacing(0);
+        m_lead = new QSpacerItem(0, 0, QSizePolicy::Minimum, QSizePolicy::Fixed);
+        root->addItem(m_lead);
+
+        auto* faderBay = new QFrame;
+        faderBay->setProperty("role", "faderBay");
+        auto* row = new QHBoxLayout(faderBay);
+        row->setContentsMargins(bbui::px(4), bbui::px(4), bbui::px(4), bbui::px(4));
+        row->setSpacing(bbui::px(2));
         m_fader = new Fader(-600, 120, 0);
         m_meter = new LevelMeter(kChan);
         m_fader->setFixedHeight(bbui::travel());
@@ -134,14 +152,8 @@ BusWidget::BusWidget(Shared* shm, int index, bool hardware, const QString& title
             p.gain_db.store(sliderDb(v));
             m_gainLbl->setText(QString::asprintf("%+.1f dB", sliderDb(v)));
         });
-        m_thumb = new EqThumb;
-        m_thumb->setClickHandler([this] { emit eqEditRequested(m_index); });
-        root->addWidget(m_thumb, 0);
-
-        m_lead = new QSpacerItem(0, 0, QSizePolicy::Minimum, QSizePolicy::Fixed);
-        root->addItem(m_lead);
         row->addStretch(); row->addWidget(m_fader); row->addWidget(m_meter); row->addStretch();
-        root->addLayout(row, 0);
+        root->addWidget(faderBay, 0);
     }
     m_gainLbl = makeLabel("+0.0 dB", "gain");
     m_gainLbl->setCursor(Qt::PointingHandCursor);
@@ -164,7 +176,7 @@ BusWidget::BusWidget(Shared* shm, int index, bool hardware, const QString& title
         root->addWidget(m_streamTag);
     }
     root->addStretch(1);
-    setMinimumWidth(bbui::px(100));
+    setMinimumWidth(bbui::px(108));
 }
 
 void BusWidget::setLive(bool live) { m_meter->setStale(!live); }

@@ -70,32 +70,51 @@ void Knob::paintEvent(QPaintEvent*)
 
     const int textH = bbui::px(12);
     const int side  = qMin(width(), height() - textH);
-    const QRectF box((width() - side) / 2.0 + 3.0, 1.0, side - 6.0, side - 6.0);
+    const QRectF box((width() - side) / 2.0 + 3.5, 2.0, side - 7.0, side - 7.0);
+    const QPointF c = box.center();
 
     const double frac  = (m_hi == m_lo) ? 0.0 : double(m_value - m_lo) / double(m_hi - m_lo);
     const double dfrac = (m_hi == m_lo) ? 0.0 : double(m_def   - m_lo) / double(m_hi - m_lo);
     const bool   atDef = (m_value == m_def);
-    const double arcW  = qMax(3.0, box.width() * 0.115);
+    const double arcW  = qMax(2.6, box.width() * 0.105);
 
-    // --- track ------------------------------------------------------------
-    //
-    // Was panelAlt, which measures 1.19:1 against a card and 1.02:1 against the
-    // bare window - and since the card never painted, every knob in the app
-    // read as a featureless coin with a tally mark on it.
-    QPen track(bbcolor::ensureContrast(t.border, t.panel, 1.9), arcW,
+    // --- calibrated outer scale ticks (-135, 0, +135) ---------------------
+    const double tickR0 = box.width() * 0.50 + 1.5;
+    const double tickR1 = tickR0 + 2.4;
+    const QColor tickCol = bbcolor::mix(t.panel, t.text, 0.36);
+    for (int i = 0; i <= 4; ++i) {
+        const double aDeg = kStartAngle - kSweep * (i / 4.0);
+        const double rad = qDegreesToRadians(aDeg);
+        const QPointF u(qCos(rad), -qSin(rad));
+        const bool mid = (i == 2);
+        p.setPen(QPen(mid ? bbcolor::mix(t.panel, t.text, 0.55) : tickCol, mid ? 1.2 : 0.9,
+                      Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(c + u * tickR0, c + u * (mid ? tickR1 + 0.6 : tickR1));
+    }
+
+    // --- recessed track groove --------------------------------------------
+    p.setPen(QPen(t.well, arcW + 1.4, Qt::SolidLine, Qt::RoundCap));
+    p.drawArc(box, int(kStartAngle * 16), int(-kSweep * 16));
+    QPen track(bbcolor::ensureContrast(t.border, t.panel, 1.7), qMax(1.8, arcW - 0.8),
                Qt::SolidLine, Qt::RoundCap);
     p.setPen(track);
     p.drawArc(box, int(kStartAngle * 16), int(-kSweep * 16));
 
-    // --- value arc --------------------------------------------------------
-    //
-    // Always drawn, including at the default: the old guards (`frac > 0.004`
-    // and `|span| > 0.6`) both failed at rest, so the app's resting state was
-    // its worst-looking one. A bipolar arc grows from the *default*, not the
-    // range midpoint - the recorder's -60..+12 knob defaults to 0 dB and used
-    // to draw a filled arc across the whole -24..0 region as if boosted.
+    // --- luminous value arc -----------------------------------------------
     const QColor acc = m_accent.isValid() ? m_accent : t.accent;
-    const QColor arcCol = atDef ? bbcolor::mix(acc, t.panel, 0.55) : acc;
+    const QColor arcCol = atDef ? bbcolor::mix(acc, t.panel, 0.50) : acc;
+    if (!atDef && (m_hover || m_dragging)) {
+        QColor glow = arcCol;
+        glow.setAlpha(t.dark ? 55 : 40);
+        p.setPen(QPen(glow, arcW + 2.6, Qt::SolidLine, Qt::RoundCap));
+        if (m_bipolar) {
+            const double from = kStartAngle - kSweep * dfrac;
+            const double span = -kSweep * (frac - dfrac);
+            p.drawArc(box, int(from * 16), int(qAbs(span) < 0.8 ? (span < 0 ? -13 : 13) : span * 16));
+        } else {
+            p.drawArc(box, int(kStartAngle * 16), int(-kSweep * qMax(frac, 0.008) * 16));
+        }
+    }
     QPen fill(arcCol, arcW, Qt::SolidLine, Qt::RoundCap);
     p.setPen(fill);
     if (m_bipolar) {
@@ -108,58 +127,42 @@ void Knob::paintEvent(QPaintEvent*)
         p.drawArc(box, int(kStartAngle * 16), int(span * 16));
     }
 
-    // --- body: shadow, bezel, face, specular ------------------------------
-    const QPointF c = box.center();
-    const double r = box.width() / 2.0 - arcW * 0.9;
+    // --- anodized cap: shadow, metallic chamfer ring, concave face --------
+    const double r = box.width() / 2.0 - arcW * 0.95;
 
     p.setPen(Qt::NoPen);
-    p.setBrush(QColor(0, 0, 0, t.dark ? 90 : 34));
-    p.drawEllipse(c + QPointF(0, r * 0.10), r * 1.03, r * 1.03);
+    p.setBrush(QColor(0, 0, 0, t.dark ? 115 : 40));
+    p.drawEllipse(c + QPointF(0, r * 0.13), r * 1.03, r * 1.03);
 
-    p.setBrush(bbcolor::nudge(t.header, t.dark ? 10.0 : -6.0));
+    p.setBrush(bbcolor::nudge(t.header, t.dark ? 12.0 : -8.0));
     p.drawEllipse(c, r, r);
 
-    QRadialGradient g(c.x(), c.y() - r * 0.42, r * 1.75);
-    g.setColorAt(0.0, bbcolor::nudge(t.header, t.dark ? 16.0 : 5.0));
+    QRadialGradient g(c.x(), c.y() - r * 0.35, r * 1.65);
+    g.setColorAt(0.0,  bbcolor::nudge(t.header, t.dark ? 14.0 : 5.0));
     g.setColorAt(0.55, t.header);
-    g.setColorAt(1.0, bbcolor::nudge(t.header, t.dark ? -9.0 : -7.0));
+    g.setColorAt(1.0,  bbcolor::nudge(t.header, t.dark ? -10.0 : -7.0));
     p.setBrush(g);
-    p.drawEllipse(c, r * 0.90, r * 0.90);
+    p.drawEllipse(c, r * 0.89, r * 0.89);
 
-    // A thin highlight along the top edge, which is what makes it read as a
-    // physical cap rather than a filled circle.
-    QPen spec(QColor(255, 255, 255, t.dark ? 34 : 120), qMax(1.0, r * 0.07));
+    QPen spec(QColor(255, 255, 255, t.dark ? 42 : 130), qMax(1.0, r * 0.065));
     p.setPen(spec);
     p.setBrush(Qt::NoBrush);
     p.drawArc(QRectF(c.x() - r * 0.80, c.y() - r * 0.80, r * 1.60, r * 1.60),
               int(35 * 16), int(110 * 16));
 
-    if (m_hover || hasFocus()) {
-        p.setPen(QPen(t.accent, 1.0));
-        p.drawEllipse(c, r * 0.95, r * 0.95);
+    if (m_hover || hasFocus() || m_dragging) {
+        p.setPen(QPen(acc, 1.1));
+        p.drawEllipse(c, r * 0.96, r * 0.96);
     }
 
-    // --- pointer ----------------------------------------------------------
-    //
-    // A tapered wedge out to 90% of the radius. The old 2px stub covered 54%
-    // and read as a tally mark.
+    // --- precision indicator line -----------------------------------------
     const double ang = qDegreesToRadians(kStartAngle - kSweep * frac);
     const QPointF dir(qCos(ang), -qSin(ang));
-    const QPointF nrm(-dir.y(), dir.x());
-    const double halfBase = qMax(1.1, r * 0.15);
-    QPolygonF wedge;
-    wedge << c + dir * (r * 0.90)
-          << c + dir * (r * 0.22) + nrm * halfBase
-          << c + dir * (r * 0.22) - nrm * halfBase;
-    p.setPen(Qt::NoPen);
-    p.setBrush(atDef ? bbcolor::ensureContrast(t.text, t.header, 3.0) : t.accent);
-    p.drawPolygon(wedge);
+    p.setPen(QPen(atDef ? bbcolor::ensureContrast(t.text, t.header, 3.5) : acc,
+                  qMax(1.6, r * 0.16), Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(c + dir * (r * 0.28), c + dir * (r * 0.84));
 
     // --- readout ----------------------------------------------------------
-    //
-    // Fixed size: the old shrink-to-fit loop changed the font as the value
-    // changed, so a knob's own label wobbled between 7.5pt and 5pt while you
-    // dragged it. Elide instead - and keep the sign, which truncation ate.
     const QString shown = shownText();
     QFont f = p.font();
     f.setPixelSize(qMax(8, bbui::fs(9)));
@@ -168,7 +171,7 @@ void Knob::paintEvent(QPaintEvent*)
     p.setFont(f);
     const QFontMetricsF fm(f);
     p.setPen(atDef ? bbcolor::ensureContrast(t.textDim, t.panel, bbcolor::kTextFloor)
-                   : bbcolor::ensureContrast(t.accent, t.panel, 3.0));
+                   : bbcolor::ensureContrast(acc, t.panel, 3.2));
     p.drawText(QRectF(0, height() - textH - 1, width(), textH), Qt::AlignCenter,
                fm.elidedText(shown, Qt::ElideRight, width() - 1.0));
 }
@@ -270,46 +273,50 @@ void XYPad::paintEvent(QPaintEvent*)
     p.setBrush(t.well);
     p.drawRoundedRect(r, bbui::radWell(), bbui::radWell());
 
-    // Centre detent and the two ends, so the travel is readable at rest.
-    p.setPen(QPen(bbcolor::mix(t.well, t.text, 0.30), 1.0));
-    p.drawLine(QPointF(r.center().x(), r.top() + 3), QPointF(r.center().x(), r.bottom() - 3));
-    p.setPen(QPen(bbcolor::mix(t.well, t.text, 0.18), 1.0));
+    // Calibrated pan ticks (-100, -50, 0, +50, +100)
+    for (int i = 1; i < 4; ++i) {
+        const double tx = r.left() + r.width() * (i / 4.0);
+        const bool mid = (i == 2);
+        p.setPen(QPen(bbcolor::mix(t.well, t.text, mid ? 0.36 : 0.16), mid ? 1.1 : 0.9));
+        p.drawLine(QPointF(tx, r.top() + (mid ? 3 : 5)), QPointF(tx, r.bottom() - (mid ? 3 : 5)));
+    }
+    p.setPen(QPen(bbcolor::mix(t.well, t.text, 0.16), 1.0));
     p.drawLine(QPointF(r.left() + 4, r.center().y()), QPointF(r.right() - 4, r.center().y()));
 
     const double px_ = r.left() + (m_x + 100) / 200.0 * r.width();
 
-    // A filled bar from centre to the handle: pan is a signed quantity and this
-    // is the only thing that showed which way and how far.
     if (!centred) {
-        QColor fill = t.accent; fill.setAlpha(120);
+        QColor fill = t.accent;
+        fill.setAlpha(135);
         p.setPen(Qt::NoPen);
         p.setBrush(fill);
         const double x0 = qMin(r.center().x(), px_), x1 = qMax(r.center().x(), px_);
-        p.drawRect(QRectF(x0, r.center().y() - 2, x1 - x0, 4));
+        p.drawRoundedRect(QRectF(x0, r.center().y() - 2.5, x1 - x0, 5), 1.5, 1.5);
     }
 
-    p.setPen(QPen(centred ? bbcolor::mix(t.well, t.text, 0.5) : t.accent, 1.4));
+    const QColor indCol = centred ? bbcolor::mix(t.well, t.text, 0.55) : t.accent;
+    p.setPen(QPen(indCol, 1.6, Qt::SolidLine, Qt::RoundCap));
     p.drawLine(QPointF(px_, r.top() + 3), QPointF(px_, r.bottom() - 3));
-    p.setBrush(centred ? bbcolor::mix(t.well, t.text, 0.5) : t.accent);
+    p.setBrush(indCol);
     p.setPen(Qt::NoPen);
     p.drawEllipse(QPointF(px_, r.center().y()), 3.4, 3.4);
 
-    // L / C / R, so the control says what it is.
     QFont f = p.font();
     f.setPixelSize(qMax(7, bbui::fs(8)));
+    f.setBold(!centred);
     bbui::makeTabular(f);
     p.setFont(f);
-    p.setPen(bbcolor::ensureContrast(t.textDim, t.well, 3.2));
+    p.setPen(bbcolor::ensureContrast(centred ? t.textDim : t.text, t.well, 3.5));
     const QString lbl = centred ? QStringLiteral("C")
                                 : QString::asprintf("%c %d", m_x < 0 ? 'L' : 'R', qAbs(m_x));
-    p.drawText(r.adjusted(4, 0, -4, 0), Qt::AlignLeft | Qt::AlignVCenter,
+    p.drawText(r.adjusted(5, 0, -5, 0), Qt::AlignLeft | Qt::AlignVCenter,
                centred ? QStringLiteral("L") : QString());
-    p.drawText(r.adjusted(4, 0, -4, 0), Qt::AlignRight | Qt::AlignVCenter,
+    p.drawText(r.adjusted(5, 0, -5, 0), Qt::AlignRight | Qt::AlignVCenter,
                centred ? QStringLiteral("R") : QString());
-    if (!centred) p.drawText(r, Qt::AlignCenter, lbl);
-    else          p.drawText(r, Qt::AlignCenter, QStringLiteral("C"));
+    p.drawText(r, Qt::AlignCenter, lbl);
 
-    p.setPen(QPen(m_hover || hasFocus() ? t.accent : t.border, 1.0));
+    p.setPen(QPen(m_hover || hasFocus() || m_dragging ? t.accent
+                  : bbcolor::mix(t.border, t.panel, 0.35), 1.0));
     p.setBrush(Qt::NoBrush);
     p.drawRoundedRect(r, bbui::radWell(), bbui::radWell());
 }
@@ -446,43 +453,45 @@ void Fader::paintEvent(QPaintEvent*)
                    Qt::AlignRight | Qt::AlignVCenter, s);
     }
 
-    // --- groove -----------------------------------------------------------
-    p.setPen(Qt::NoPen);
+    // --- groove slot ------------------------------------------------------
+    p.setPen(QPen(bbcolor::mix(t.border, t.panel, 0.35), 1.0));
     p.setBrush(t.well);
     p.drawRoundedRect(g, bbui::radWell(), bbui::radWell());
+    p.setPen(QPen(QColor(0, 0, 0, t.dark ? 90 : 25), 1.0));
+    p.drawLine(QPointF(g.left() + 1, g.top() + 1), QPointF(g.left() + 1, g.bottom() - 1));
 
-    // Travel indication as a narrow centred stripe, not a filled groove: a
-    // full-width saturated column beside a level meter reads as a second meter,
-    // and in Everforest `accent` and `meterLow` are byte-identical.
     const double y = valueToY(m_value);
-    QRectF stripe(g.center().x() - 1.5, y, 3.0, g.bottom() - y);
-    p.setBrush(m_value == m_def ? bbcolor::mix(t.accent, t.well, 0.45) : t.accent);
-    p.drawRoundedRect(stripe, 1.5, 1.5);
+    QRectF stripe(g.center().x() - 1.4, y, 2.8, g.bottom() - y);
+    p.setPen(Qt::NoPen);
+    p.setBrush(m_value == m_def ? bbcolor::mix(t.accent, t.well, 0.42) : t.accent);
+    p.drawRoundedRect(stripe, 1.4, 1.4);
 
-    // --- cap --------------------------------------------------------------
+    // --- sculpted concave studio fader cap -------------------------------
     const QRectF cap = capRect();
     const double rad = bbui::px(3);
 
-    p.setBrush(QColor(0, 0, 0, t.dark ? 96 : 40));
-    p.drawRoundedRect(cap.translated(0, 1.5), rad, rad);
+    p.setBrush(QColor(0, 0, 0, t.dark ? 118 : 44));
+    p.drawRoundedRect(cap.translated(0, 2.0), rad, rad);
 
     QLinearGradient lg(cap.topLeft(), cap.bottomLeft());
-    lg.setColorAt(0.0,  bbcolor::nudge(t.header, t.dark ? 18.0 : 7.0));
-    lg.setColorAt(0.46, bbcolor::nudge(t.header, t.dark ? 8.0  : 2.0));
-    lg.setColorAt(0.54, bbcolor::nudge(t.header, t.dark ? -4.0 : -3.0));
-    lg.setColorAt(1.0,  bbcolor::nudge(t.header, t.dark ? -10.0 : -8.0));
+    lg.setColorAt(0.00, bbcolor::nudge(t.header, t.dark ? 20.0 : 8.0));
+    lg.setColorAt(0.24, bbcolor::nudge(t.header, t.dark ? 6.0  : 2.0));
+    lg.setColorAt(0.50, bbcolor::nudge(t.header, t.dark ? -9.0 : -6.0));
+    lg.setColorAt(0.76, bbcolor::nudge(t.header, t.dark ? 4.0  : 1.0));
+    lg.setColorAt(1.00, bbcolor::nudge(t.header, t.dark ? -13.0 : -9.0));
     p.setBrush(lg);
-    p.setPen(QPen(hasFocus() || m_dragging || m_hover ? t.accent : t.border, 1.0));
+    p.setPen(QPen(hasFocus() || m_dragging || m_hover ? t.accent
+                  : bbcolor::nudge(t.border, t.dark ? 8.0 : -6.0), 1.0));
     p.drawRoundedRect(cap, rad, rad);
 
-    // Grip seam, then the read line: the seam gives it a body, the read line is
-    // what you actually align against the scale.
-    p.setPen(QPen(QColor(0, 0, 0, t.dark ? 70 : 30), 1.0));
-    for (double o : { -3.0, 3.0 })
+    // Twin grip seams + precision unity hairline
+    p.setPen(QPen(QColor(0, 0, 0, t.dark ? 85 : 35), 1.0));
+    for (double o : { -3.5, 3.5 })
         p.drawLine(QPointF(cap.left() + 4, cap.center().y() + o),
                    QPointF(cap.right() - 4, cap.center().y() + o));
     p.setPen(QPen(m_value == m_def ? t.accent
-                                   : bbcolor::ensureContrast(t.text, t.header, 3.0), 1.6));
+                                   : bbcolor::ensureContrast(t.text, t.header, 3.4), 1.7,
+                  Qt::SolidLine, Qt::RoundCap));
     p.drawLine(QPointF(cap.left() + 3, cap.center().y()),
                QPointF(cap.right() - 3, cap.center().y()));
 }

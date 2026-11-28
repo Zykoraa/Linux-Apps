@@ -17,6 +17,7 @@
 class AppsDialog;
 class AlignDialog;
 class DiagnoseDialog;
+class FluidStudioView;
 class QAction;
 class QCloseEvent;
 class QComboBox;
@@ -29,6 +30,7 @@ class QPushButton;
 class QResizeEvent;
 class QScrollArea;
 class QSplitter;
+class QStackedWidget;
 class QTimer;
 
 class MainWindow : public QMainWindow {
@@ -103,6 +105,9 @@ private:
     bool loadPresetFile(const QString& path);
     void rebuildPresetBar();
     void setPresetBarVisible(bool on);
+    void setUiMode(bool fluid);
+    void showStudioMenu(const QPoint& globalPos);
+    void showThemeMenu(const QPoint& globalPos);
     void savePresetAs();
     void presetMenu(QWidget* anchor, const QString& name, const QString& path,
                     const QPoint& pos);
@@ -129,6 +134,11 @@ private:
     QSplitter* m_consoleSplit = nullptr;
     QFrame*  m_commandBar = nullptr;
     QWidget* m_recContainer = nullptr;
+    QWidget* m_classicPage = nullptr;
+    QStackedWidget* m_viewStack = nullptr;
+    FluidStudioView* m_fluidView = nullptr;
+    QAction* m_fluidModeAct = nullptr;
+    bool     m_fluidMode = true;
     int      m_consoleChrome = 0;
     bool     m_layoutDirty = true;
     uint32_t m_devRound = 0;
@@ -149,6 +159,7 @@ private:
     QPushButton* m_clipBtn = nullptr;
     QPushButton* m_dspToggleBtn = nullptr;
     QPushButton* m_recToggleBtn = nullptr;
+    QLabel*      m_enginePill   = nullptr;
     QPushButton* m_vocalBtn = nullptr;
     QComboBox*   m_vocalPreset = nullptr;
     QPushButton* m_vocalGuiBtn = nullptr;

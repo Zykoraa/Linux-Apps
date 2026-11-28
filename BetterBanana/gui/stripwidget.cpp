@@ -7,6 +7,7 @@
 
 #include <QComboBox>
 #include <QEvent>
+#include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -39,11 +40,22 @@ StripWidget::StripWidget(Shared* shm, int index, bool hardware, const QString& t
     setAttribute(Qt::WA_StyledBackground, true);
     auto* root = new QVBoxLayout(this);
     m_root = root;
-    root->setContentsMargins(bbui::gapS() + 1, bbui::gapS() + 2, bbui::gapS() + 1, bbui::gapS() + 2);
+    root->setContentsMargins(bbui::gapS() + 2, bbui::gapS() + 2, bbui::gapS() + 2, bbui::gapS() + 2);
     root->setSpacing(bbui::gapS());
-    m_header = makeHeader(labelFor(shm, true, index, title), "header");
-    installRename(m_header, shm, true, index, title, this);
-    root->addWidget(m_header);
+
+    {   // Scribble strip row: compact channel badge + renameable name plate
+        static const char* const kBadge[kStrips] = { "IN 1", "IN 2", "IN 3", "V1", "V2", "V3" };
+        auto* hrow = new QHBoxLayout;
+        hrow->setSpacing(bbui::gapXS());
+        auto* tag = makeLabel(kBadge[index], "tag");
+        tag->setToolTip(hardware ? "Hardware input channel" : "Virtual mixer input");
+        m_header = makeHeader(labelFor(shm, true, index, title), "header",
+                              Qt::AlignLeft | Qt::AlignVCenter);
+        installRename(m_header, shm, true, index, title, this);
+        hrow->addWidget(tag);
+        hrow->addWidget(m_header, 1);
+        root->addLayout(hrow);
+    }
 
     if (m_hardware) {
         m_device = new DeviceCombo;
@@ -75,9 +87,11 @@ StripWidget::StripWidget(Shared* shm, int index, bool hardware, const QString& t
 
     StripParams& p = m_shm->strip[m_index];
 
-    m_dspPanel = new QWidget;
-    auto* dspLay = new QVBoxLayout(m_dspPanel);
-    dspLay->setContentsMargins(0, 0, 0, 0);
+    auto* dspBay = new QFrame;
+    dspBay->setProperty("role", "bay");
+    m_dspPanel = dspBay;
+    auto* dspLay = new QVBoxLayout(dspBay);
+    dspLay->setContentsMargins(bbui::px(4), bbui::px(5), bbui::px(4), bbui::px(5));
     dspLay->setSpacing(bbui::gapS());
 
     if (m_hardware) {
@@ -99,6 +113,10 @@ StripWidget::StripWidget(Shared* shm, int index, bool hardware, const QString& t
         grRow->addWidget(m_compGr, 1);
         g->addLayout(grRow, 2, 0, 1, 3);
         dspLay->addLayout(g);
+
+        auto* sep = new QFrame;
+        sep->setProperty("role", "hsep");
+        dspLay->addWidget(sep);
     }
 
     {   // 3-band tone EQ (collapsible together with dynamics)
@@ -112,7 +130,7 @@ StripWidget::StripWidget(Shared* shm, int index, bool hardware, const QString& t
         connect(m_eqHi,  &Knob::valueChanged, this, [&p](int v){ p.eq_high.store(v / 10.0f); });
         dspLay->addLayout(g);
     }
-    root->addWidget(m_dspPanel);
+    root->addWidget(dspBay);
 
     {   // Split parametric EQ and Voice FX toggle + direct edit buttons.
         auto* row = new QHBoxLayout;
@@ -175,12 +193,15 @@ StripWidget::StripWidget(Shared* shm, int index, bool hardware, const QString& t
         root->addWidget(m_mute);
     }
 
-    {   // Fader + meter
+    {   // Fader + meter inside recessed fader bay
         m_lead = new QSpacerItem(0, 0, QSizePolicy::Minimum, QSizePolicy::Fixed);
         root->addItem(m_lead);
 
-        auto* row = new QHBoxLayout;
-        row->setSpacing(0);
+        auto* faderBay = new QFrame;
+        faderBay->setProperty("role", "faderBay");
+        auto* row = new QHBoxLayout(faderBay);
+        row->setContentsMargins(bbui::px(4), bbui::px(4), bbui::px(4), bbui::px(4));
+        row->setSpacing(bbui::px(2));
         m_fader = new Fader(-600, 120, 0);
         m_meter = new LevelMeter(kChan);
         m_fader->setFixedHeight(bbui::travel());
@@ -194,7 +215,7 @@ StripWidget::StripWidget(Shared* shm, int index, bool hardware, const QString& t
             m_gainLbl->setText(QString::asprintf("%+.1f dB", sliderDb(v)));
         });
         row->addStretch(); row->addWidget(m_fader); row->addWidget(m_meter); row->addStretch();
-        root->addLayout(row, 0);
+        root->addWidget(faderBay, 0);
     }
 
     m_gainLbl = makeLabel("+0.0 dB", "gain");
@@ -206,17 +227,21 @@ StripWidget::StripWidget(Shared* shm, int index, bool hardware, const QString& t
     m_duckGr->setToolTip("Ducker attenuation");
     root->addWidget(m_duckGr);
 
-    {   // Intellipan
+    {   // Pan, Stream Send & Bus Matrix bay
+        auto* routBay = new QFrame;
+        routBay->setProperty("role", "bay");
+        auto* routLay = new QVBoxLayout(routBay);
+        routLay->setContentsMargins(bbui::px(5), bbui::px(5), bbui::px(5), bbui::px(5));
+        routLay->setSpacing(bbui::gapS());
+
         m_pan = new XYPad;
-        m_pan->setFixedHeight(bbui::px(34));
+        m_pan->setFixedHeight(bbui::px(32));
         m_pan->setToolTip("Pan. Double-click to centre.");
         connect(m_pan, &XYPad::valuesChanged, this, [&p](int x, int) {
             p.pan_x.store(x / 100.0f);
         });
-        root->addWidget(m_pan);
-    }
+        routLay->addWidget(m_pan);
 
-    {   // The stream send
         auto* g = new QGridLayout;
         g->setSpacing(0);
         m_send = addKnob(g, 0, "STREAM", -600, 120, 0, true);
@@ -235,10 +260,8 @@ StripWidget::StripWidget(Shared* shm, int index, bool hardware, const QString& t
             m_shm->strip[m_index].send_db[sb].store(clamp_send(v / 10.0f));
         });
         m_send->installEventFilter(this);
-        root->addLayout(g);
-    }
+        routLay->addLayout(g);
 
-    {   // Bus assignment: 2-row matrix (A1..A3 over B1..B2) for clean legibility.
         auto* busBox = new QVBoxLayout;
         busBox->setSpacing(bbui::gapXS());
         auto* rowA = new QHBoxLayout; rowA->setSpacing(bbui::gapXS());
@@ -254,9 +277,11 @@ StripWidget::StripWidget(Shared* shm, int index, bool hardware, const QString& t
         }
         busBox->addLayout(rowA);
         busBox->addLayout(rowB);
-        root->addLayout(busBox);
+        routLay->addLayout(busBox);
+
+        root->addWidget(routBay);
     }
-    setMinimumWidth(bbui::px(112));
+    setMinimumWidth(bbui::px(118));
 }
 
 int StripWidget::meterTop() const { return m_meter->mapTo(this, QPoint(0, 0)).y(); }

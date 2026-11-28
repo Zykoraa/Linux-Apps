@@ -37,9 +37,9 @@ const QVector<Theme>& builtinThemes()
 
     // name              dark  bg        panel     panelAlt  header    border    text      textDim   accent    busA      busB      mute      solo      mono      eqOn      rec       mLow      mMid      mHigh     mPeak     mHold
     v << mk("BetterBanana Dark", true,
-            "#15181d","#1f242c","#12151a","#2b3038","#333a45","#dfe6f0","#7d8a99","#6ee7a8",
-            "#6ee7a8","#8fd0ff","#ff6b6b","#ffd24a","#7fb2ff","#c9a7ff","#ff5c5c",
-            "#3ccf7a","#d8c65a","#e8903c","#e63f3f","#e8eef7");
+            "#0d0f13","#161a21","#1f242e","#252b37","#2c3342","#e6ebf4","#8b96aa","#34d399",
+            "#34d399","#56ccf2","#f05252","#f5b83d","#818cf8","#c084fc","#ef4444",
+            "#22c55e","#eab308","#f97316","#ef4444","#f1f5f9");
     v << mk("Catppuccin Mocha", true,
             "#1e1e2e","#313244","#181825","#45475a","#585b70","#cdd6f4","#a6adc8","#89b4fa",
             "#a6e3a1","#89b4fa","#f38ba8","#f9e2af","#89dceb","#cba6f7","#eba0ac",
@@ -83,6 +83,26 @@ const QVector<Theme>& builtinThemes()
             "#002b36","#073642","#00212b","#0b4451","#586e75","#93a1a1","#657b83","#2aa198",
             "#859900","#268bd2","#dc322f","#b58900","#2aa198","#6c71c4","#dc322f",
             "#859900","#b58900","#cb4b16","#dc322f","#93a1a1");
+
+    v << mk("Midnight Dusk", true,
+            "#131624","#23283d","#1b2033","#2e3450","#454d70","#eef2ff","#9aa8cc","#c293ff",
+            "#67e4b8","#66c4ff","#ff6b6b","#ffd166","#8594ff","#c293ff","#ff5c7a",
+            "#67e4b8","#ffd166","#ff896d","#ff5c7a","#f4f7ff");
+
+    v << mk("Ocean Aurora", true,
+            "#0a151e","#142636","#0f1d29","#1d354a","#32526d","#e6f6ff","#8fb5cc","#38e8d6",
+            "#4ee39f","#5cc2ff","#ff6b78","#f7c96b","#8f9eff","#c490ff","#ff5c6c",
+            "#4ee39f","#f7c96b","#ff9966","#ff5c6c","#e6f6ff");
+
+    v << mk("Ember Velvet", true,
+            "#191217","#291e26","#20171e","#372834","#564050","#f7ebf0","#b59aa8","#ff896d",
+            "#6ee0a8","#73c2fb","#ff5e78","#f5c16c","#9ea8ff","#d48cff","#ff4d6d",
+            "#6ee0a8","#f5c16c","#ff896d","#ff4d6d","#f7ebf0");
+
+    v << mk("Porcelain Glass", false,
+            "#eef1f7","#dfe5f0","#d3dbe8","#c5cfe0","#adb9ce","#22283a","#545f7a","#2563eb",
+            "#1d9a6c","#2563eb","#d63252","#c47a0a","#148499","#7c3aed","#dc2646",
+            "#1d9a6c","#c47a0a","#e06020","#d63252","#22283a");
 
     return v;
 }
@@ -208,6 +228,17 @@ QString buildStyleSheet(const Theme& t)
     const QString edge = c(bbcolor::ensureContrast(t.border, t.well, bbcolor::kBoundFloor));
 
     const QString onAccent = c(onFill(t.accent));
+    const QString cardTop  = c(bbcolor::nudge(t.panel, t.dark ? 2.5 : 2.0));
+    const QString cardBot  = c(bbcolor::nudge(t.panel, t.dark ? -1.5 : -1.5));
+    const QString btnTop   = c(bbcolor::nudge(t.panelAlt, t.dark ? 3.5 : 2.5));
+    const QString btnBot   = c(bbcolor::nudge(t.panelAlt, t.dark ? -2.0 : -2.0));
+    const QString bayBg    = c(bbcolor::mix(t.well, t.panel, 0.35));
+    const QString bayEdge  = c(bbcolor::mix(t.border, t.panel, 0.40));
+    const QString secBg    = c(bbcolor::nudge(t.bg, t.dark ? -2.0 : -2.5));
+    const QString cardGrad = QString("qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 %1,stop:1 %2)")
+                                 .arg(cardTop, cardBot);
+    const QString btnGrad  = QString("qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 %1,stop:1 %2)")
+                                 .arg(btnTop, btnBot);
 
     QString s;
     s += QString("QWidget{color:%1;font-size:%2px;}").arg(c(t.text)).arg(fsControl());
@@ -215,40 +246,43 @@ QString buildStyleSheet(const Theme& t)
             .arg(c(t.bg));
 
     // --- surfaces ---------------------------------------------------------
-    s += QString("QGroupBox{background:transparent;border:1px solid %1;border-radius:%2px;"
-                 "margin-top:%3px;padding-top:%4px;font-size:%5px;font-weight:bold;color:%6;}")
-            .arg(c(t.border)).arg(radCard()).arg(px(14)).arg(px(6)).arg(fsControl()).arg(dim);
-    s += QString("QGroupBox::title{subcontrol-origin:margin;left:%1px;padding:0 %2px;color:%3;}")
-            .arg(px(10)).arg(px(5)).arg(dim);
+    s += QString("QGroupBox{background:%1;border:1px solid %2;border-radius:%3px;"
+                 "margin-top:%4px;padding:%5px %6px %6px %6px;font-size:%7px;font-weight:bold;color:%8;}")
+            .arg(cardGrad, c(t.border)).arg(radCard()).arg(px(14)).arg(px(8)).arg(px(6)).arg(fsControl()).arg(dim);
+    s += QString("QGroupBox::title{subcontrol-origin:margin;left:%1px;padding:0 %2px;color:%3;letter-spacing:0.6px;}")
+            .arg(px(10)).arg(px(6)).arg(dim);
     s += QString("QGroupBox:disabled{border-color:%1;color:%1;}").arg(off);
 
-    // Strips, buses and the tape deck are raised cards against the window.
-    // WA_StyledBackground has to be set on each of them for Qt to honour this -
-    // a moc'd QWidget subclass never gets it automatically, which is why this
-    // rule painted nothing at all for the whole life of the app.
+    // Strips, buses and the tape deck are anodized chassis cards over recessed bays.
     s += QString("QWidget[role=\"card\"]{background:%1;border:1px solid %2;border-radius:%3px;}")
-            .arg(c(t.panel), c(t.border)).arg(radCard());
+            .arg(cardGrad, c(t.border)).arg(radCard());
     s += QString("QWidget[role=\"cardVirtual\"]{background:%1;border:1px solid %2;"
-                 "border-radius:%3px;}").arg(c(t.panel), c(t.busB)).arg(radCard());
+                 "border-radius:%3px;}").arg(cardGrad, c(t.busB)).arg(radCard());
     s += QString("QWidget[role=\"cardHwIn\"]{background:%1;border:1px solid %2;"
                  "border-top:2px solid %3;border-radius:%4px;}")
-            .arg(c(t.panel), c(t.border), c(t.accent)).arg(radCard());
+            .arg(cardGrad, c(t.border), c(t.accent)).arg(radCard());
     s += QString("QWidget[role=\"cardVirtIn\"]{background:%1;border:1px solid %2;"
                  "border-top:2px solid %3;border-radius:%4px;}")
-            .arg(c(t.panel), c(t.border), c(t.busB)).arg(radCard());
+            .arg(cardGrad, c(t.border), c(t.busB)).arg(radCard());
     s += QString("QWidget[role=\"cardBusA\"]{background:%1;border:1px solid %2;"
                  "border-top:2px solid %3;border-radius:%4px;}")
-            .arg(c(t.panel), c(t.border), c(t.busA)).arg(radCard());
+            .arg(cardGrad, c(t.border), c(t.busA)).arg(radCard());
     s += QString("QWidget[role=\"cardBusB\"]{background:%1;border:1px solid %2;"
                  "border-top:2px solid %3;border-radius:%4px;}")
-            .arg(c(t.panel), c(t.border), c(t.busB)).arg(radCard());
+            .arg(cardGrad, c(t.border), c(t.busB)).arg(radCard());
 
     s += QString("QFrame[role=\"toolbar\"]{background:%1;border-bottom:1px solid %2;}")
-            .arg(c(t.panel), c(t.border));
-    s += QString("QFrame[role=\"section\"]{background:transparent;border:1px solid %1;border-radius:%2px;}")
-            .arg(c(t.border)).arg(radCard());
+            .arg(cardGrad, c(t.border));
+    s += QString("QFrame[role=\"toolGroup\"]{background:%1;border:1px solid %2;border-radius:%3px;}")
+            .arg(c(t.well), bayEdge).arg(px(6));
+    s += QString("QFrame[role=\"section\"]{background:%1;border:1px solid %2;border-radius:%3px;}")
+            .arg(secBg, bayEdge).arg(radCard() + 2);
+    s += QString("QFrame[role=\"bay\"],QFrame[role=\"faderBay\"]{background:%1;border:1px solid %2;border-radius:%3px;}")
+            .arg(bayBg, bayEdge).arg(px(5));
     s += QString("QFrame[role=\"vsep\"]{background:%1;border:0;min-width:1px;max-width:1px;}")
             .arg(c(t.border));
+    s += QString("QFrame[role=\"hsep\"]{background:%1;border:0;min-height:1px;max-height:1px;}")
+            .arg(bayEdge);
 
     // A strip that is not soloed while something else is, and a strip whose
     // device is named but not attached. Both are states the engine already
@@ -308,21 +342,30 @@ QString buildStyleSheet(const Theme& t)
 
     // --- text -------------------------------------------------------------
     s += QString("QLabel{background:transparent;color:%1;}").arg(c(t.text));
+    s += QString("QLabel[role=\"brand\"]{color:%1;font-size:%2px;font-weight:bold;letter-spacing:1.1px;padding:0 %3px;}")
+            .arg(c(t.text)).arg(fsControl() + 1).arg(px(4));
+    s += QString("QLabel[role=\"enginePill\"]{background:%1;color:%2;border:1px solid %3;border-radius:%4px;"
+                 "padding:%5px %6px;font-size:%7px;font-weight:600;}")
+            .arg(c(t.well), dim, bayEdge).arg(radCtl()).arg(px(2)).arg(px(7)).arg(fsCaption());
+    s += QString("QLabel[role=\"enginePill\"][live=\"true\"]{color:%1;border-color:%2;}")
+            .arg(c(bbcolor::ensureContrast(t.accent, t.well, bbcolor::kTextFloor)), bayEdge);
+    s += QString("QLabel[role=\"enginePill\"][live=\"false\"]{color:%1;}")
+            .arg(c(bbcolor::ensureContrast(t.mute, t.well, bbcolor::kTextFloor)));
     s += QString("QLabel[role=\"caption\"]{color:%1;font-size:%2px;}").arg(dim).arg(fsCaption());
-    s += QString("QLabel[role=\"secTitle\"]{color:%1;font-size:%2px;font-weight:bold;}").arg(dim).arg(fsCaption());
+    s += QString("QLabel[role=\"secTitle\"]{color:%1;font-size:%2px;font-weight:bold;letter-spacing:1.2px;}").arg(dim).arg(fsCaption());
     s += QString("QLabel[role=\"subTitle\"]{color:%1;font-size:%2px;font-weight:bold;}").arg(dim).arg(fsTiny());
     // Three five-letter words share a knob grid barely a hundred pixels wide,
     // directly above the values they name - so they can afford a step down
     // where a free-standing caption cannot.
-    s += QString("QLabel[role=\"knobcap\"]{color:%1;font-size:%2px;}").arg(dim).arg(fsTiny());
+    s += QString("QLabel[role=\"knobcap\"]{color:%1;font-size:%2px;letter-spacing:0.4px;}").arg(dim).arg(fsTiny());
     s += QString("QLabel[role=\"value\"]{color:%1;font-size:%2px;font-weight:bold;}")
             .arg(c(bbcolor::ensureContrast(t.accent, t.panel, bbcolor::kTextFloor)))
             .arg(fsCaption());
     {
         const QColor plate = bbcolor::fitFill(t.header, bbcolor::kTextFloor);
         s += QString("QLabel[role=\"header\"]{background:%1;color:%2;font-weight:bold;"
-                     "font-size:%3px;padding:4px 2px;border-radius:%4px;}")
-                .arg(c(plate), c(onFill(plate))).arg(fsControl()).arg(radCtl());
+                     "font-size:%3px;padding:%5px %6px;border-radius:%4px;}")
+                .arg(c(plate), c(onFill(plate))).arg(fsControl()).arg(radCtl()).arg(px(3)).arg(px(5));
     }
     // Bus plates used to be a saturated slab with hard-coded ink on top - four
     // of the eight AA failures in the app lived here. The identity moves to the
@@ -331,23 +374,24 @@ QString buildStyleSheet(const Theme& t)
         s += QString("QLabel[role=\"%1\"]{background:%2;color:%3;font-weight:bold;font-size:%4px;"
                      "padding:%5px %6px %5px %7px;border-radius:%8px;border-left:%9px solid %10;}")
                 .arg(r, c(t.panelAlt), c(t.text)).arg(fsControl())
-                .arg(px(4)).arg(px(2)).arg(px(6)).arg(radCtl()).arg(px(3))
+                .arg(px(4)).arg(px(4)).arg(px(6)).arg(radCtl()).arg(px(3))
                 .arg(c(QLatin1String(r) == QLatin1String("headerA") ? t.busA : t.busB));
-    s += QString("QLabel[role=\"gain\"]{color:%1;font-size:%2px;font-weight:bold;}")
-            .arg(c(t.text)).arg(fsReadout());
+    s += QString("QLabel[role=\"gain\"]{background:%1;color:%2;border:1px solid %3;border-radius:%4px;"
+                 "padding:%5px %6px;font-size:%7px;font-weight:bold;}")
+            .arg(c(t.well), c(t.text), bayEdge).arg(radCtl()).arg(px(2)).arg(px(4)).arg(fsReadout());
     s += QString("QLabel[role=\"display\"]{color:%1;font-size:%2px;font-weight:bold;}")
             .arg(c(t.text)).arg(fsDisplay());
     s += QString("QLabel[role=\"prose\"]{color:%1;font-size:%2px;}").arg(dim).arg(fsBody());
-    s += QString("QLabel[role=\"tag\"]{background:%1;color:%2;font-size:%3px;font-weight:bold;"
-                 "padding:%5px %6px;border-radius:%4px;}")
-            .arg(c(t.well), dim).arg(fsCaption()).arg(radWell()).arg(px(1)).arg(px(4));
+    s += QString("QLabel[role=\"tag\"]{background:%1;color:%2;border:1px solid %3;font-size:%4px;font-weight:bold;"
+                 "padding:%5px %6px;border-radius:%7px;}")
+            .arg(c(t.well), dim, bayEdge).arg(fsChip()).arg(px(2)).arg(px(5)).arg(radWell());
     s += QString("QLabel:disabled{color:%1;}").arg(off);
 
     // --- device pickers ---------------------------------------------------
     s += QString("QComboBox{background:%1;color:%2;border:1px solid %3;border-radius:%4px;"
                  "padding:%6px %7px;font-size:%5px;}")
-            .arg(c(t.panelAlt), c(t.text), c(t.border)).arg(radCtl()).arg(fsControl())
-            .arg(px(1)).arg(px(4));
+            .arg(btnGrad, c(t.text), c(t.border)).arg(radCtl()).arg(fsControl())
+            .arg(px(1)).arg(px(5));
     s += QString("QComboBox:hover{border-color:%1;}").arg(c(t.accent));
     s += QString("QComboBox:focus{border-color:%1;outline:1px solid %1;}").arg(c(t.accent));
     s += QString("QComboBox:disabled{color:%1;border-color:%1;}").arg(off);
@@ -359,22 +403,16 @@ QString buildStyleSheet(const Theme& t)
     // selector that already existed - the ::drop-down subcontrol stays
     // untouched, so the style keeps drawing the arrow.
     s += QString("QComboBox QAbstractItemView{background:%1;color:%2;selection-background-color:%3;"
-                 "selection-color:%4;border:1px solid %5;font-size:%6px;padding:2px;}")
+                 "selection-color:%4;border:1px solid %5;font-size:%6px;padding:3px;}")
             .arg(c(t.panelAlt), c(t.text), c(t.accent), onAccent, c(t.border)).arg(fsControl());
 
     // --- buttons ----------------------------------------------------------
-    //
-    // Two populations, one rule each. Prose buttons ("Calibrate to my voice...",
-    // "Save as...") were being set in 9px bold caps-styled chrome because the
-    // three-letter mixer chips and they shared a single rule. makeToggle()
-    // always sets a role property and no prose button anywhere does, so the
-    // split is free.
     s += QString("QPushButton{background:%1;color:%2;border:1px solid %3;border-radius:%4px;"
-                 "padding:%6px %7px;font-size:%5px;font-weight:400;}")
-            .arg(c(t.panelAlt), c(t.text), c(t.border)).arg(radCtl()).arg(fsBody())
-            .arg(px(5)).arg(px(12));
+                 "padding:%6px %7px;font-size:%5px;font-weight:500;}")
+            .arg(btnGrad, c(t.text), c(t.border)).arg(radCtl()).arg(fsBody())
+            .arg(px(4)).arg(px(11));
     s += QString("QPushButton:hover{border-color:%1;}").arg(c(t.accent));
-    s += QString("QPushButton:pressed{background:%1;}").arg(c(t.header));
+    s += QString("QPushButton:pressed{background:%1;}").arg(c(t.well));
     s += QString("QPushButton:focus{outline:1px solid %1;}").arg(c(t.accent));
     s += QString("QPushButton:disabled{color:%1;border-color:%1;}").arg(off);
 

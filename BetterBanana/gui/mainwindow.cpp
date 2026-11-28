@@ -4,6 +4,7 @@
 #include "diagnosedialog.h"
 #include "dialogs.h"
 #include "eqdialog.h"
+#include "fluidview.h"
 #include "fxdialog.h"
 #include "metrics.h"
 #include "pactl.h"
@@ -43,6 +44,7 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTimer>
@@ -72,7 +74,6 @@ MainWindow::MainWindow(Shared* shm, QWidget* parent)
     m_alert->setProperty("role", "alert");
     m_alert->setWordWrap(true);
     m_alert->setVisible(false);
-    outer->addWidget(m_alert);
 
     m_offer = new QFrame;
     m_offer->setProperty("role", "offer");
@@ -102,7 +103,6 @@ MainWindow::MainWindow(Shared* shm, QWidget* parent)
         });
         lay->addWidget(keep);
     }
-    outer->addWidget(m_offer);
 
     m_presetBar = new QWidget;
     m_presetLay = new QHBoxLayout(m_presetBar);
@@ -144,9 +144,9 @@ MainWindow::MainWindow(Shared* shm, QWidget* parent)
     inSecLay->setSpacing(bbui::gapS());
     {
         auto* hdr = new QHBoxLayout;
-        hdr->addWidget(makeLabel("INPUTS", "secTitle", Qt::AlignLeft | Qt::AlignVCenter));
+        hdr->addWidget(makeLabel("INPUT CHANNELS", "secTitle", Qt::AlignLeft | Qt::AlignVCenter));
         hdr->addStretch(1);
-        hdr->addWidget(makeLabel("Hardware (1\u20133)  \u00B7  Virtual (VAIO \u00B7 AUX \u00B7 VAIO3)",
+        hdr->addWidget(makeLabel("Hardware 1\u20133  \u00B7  Virtual VAIO / AUX / VAIO3",
                                  "caption", Qt::AlignRight | Qt::AlignVCenter));
         inSecLay->addLayout(hdr);
     }
@@ -240,12 +240,68 @@ MainWindow::MainWindow(Shared* shm, QWidget* parent)
 
     m_commandBar = buildCommandBar();
 
+    m_classicPage = new QWidget;
+    {
+        auto* cl = new QVBoxLayout(m_classicPage);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(0);
+        cl->addWidget(m_commandBar);
+        cl->addWidget(scroll, 1);
+    }
+
+    m_fluidView = new FluidStudioView(m_shm, this);
+    connect(m_fluidView, &FluidStudioView::stripEqRequested, this, &MainWindow::openStripEq);
+    connect(m_fluidView, &FluidStudioView::stripFxRequested, this, &MainWindow::openStripFx);
+    connect(m_fluidView, &FluidStudioView::busEqRequested,   this, &MainWindow::openBusEq);
+    connect(m_fluidView, &FluidStudioView::openAppsRequested, this, &MainWindow::openAppsDialog);
+    connect(m_fluidView, &FluidStudioView::toggleRecorderRequested, this, &MainWindow::setRecorderVisible);
+    connect(m_fluidView, &FluidStudioView::stripDeviceChanged, this,
+            [this](int idx, const QString& n) {
+                if (idx < 0 || idx >= kHwStrips) return;
+                m_hwIn[idx] = n;
+                writeRouting();
+                if (idx < m_strips.size()) m_strips[idx]->setDeviceValue(n);
+                applyDeviceStrip(idx, n);
+                refreshCardStates();
+            });
+    connect(m_fluidView, &FluidStudioView::busDeviceChanged, this,
+            [this](int b, const QString& n) {
+                if (b < 0 || b >= kPhysBuses) return;
+                m_busOut[b] = n;
+                writeRouting();
+                if (b < m_buses.size()) m_buses[b]->setDeviceValue(n);
+                applyDeviceEq(b, n);
+                refreshCardStates();
+            });
+    connect(m_fluidView, &FluidStudioView::stripAnalyzeRequested, this, [this](int idx) {
+        if (idx < 0 || idx >= kHwStrips || m_hwIn[idx].isEmpty()) return;
+        const QString lbl = labelFor(m_shm, true, idx, QString("Input %1").arg(idx + 1));
+        openMicAnalyzer(m_hwIn[idx], lbl);
+    });
+    connect(m_fluidView, &FluidStudioView::toggleVocalRequested, this, &MainWindow::toggleVocalChain);
+    connect(m_fluidView, &FluidStudioView::openFullVocalDialogRequested, this, &MainWindow::openVocalDialog);
+    connect(m_fluidView, &FluidStudioView::studioMenuRequested, this, &MainWindow::showStudioMenu);
+    connect(m_fluidView, &FluidStudioView::themeMenuRequested, this, &MainWindow::showThemeMenu);
+    connect(m_fluidView, &FluidStudioView::themeStepRequested, this, [this](int delta) {
+        const auto& all = builtinThemes();
+        if (all.isEmpty()) return;
+        const int n = all.size();
+        const int next = ((themeIndex() + delta) % n + n) % n;
+        applyTheme(next);
+        say(QString("Theme \u2192 %1").arg(theme().name), 2200);
+    });
+
+    m_viewStack = new QStackedWidget;
+    m_viewStack->addWidget(m_fluidView);
+    m_viewStack->addWidget(m_classicPage);
+
     auto* frame = new QWidget;
     auto* fl = new QVBoxLayout(frame);
     fl->setContentsMargins(0, 0, 0, 0);
     fl->setSpacing(0);
-    fl->addWidget(m_commandBar);
-    fl->addWidget(scroll, 1);
+    fl->addWidget(m_alert);
+    fl->addWidget(m_offer);
+    fl->addWidget(m_viewStack, 1);
     fl->addWidget(m_recContainer);
     setCentralWidget(frame);
 
@@ -258,13 +314,8 @@ MainWindow::MainWindow(Shared* shm, QWidget* parent)
     applyTheme(st.value("theme", 0).toInt());
     setStripDspVisible(st.value("view/showStripDsp", true).toBool());
     setRecorderVisible(st.value("view/showRecorder", true).toBool());
-    if (m_central) {
-        QSize need = m_central->minimumSizeHint().expandedTo(m_central->sizeHint());
-        if (m_recorder) need.rheight() += m_recorder->sizeHint().height();
-        if (m_commandBar) need.rheight() += m_commandBar->sizeHint().height();
-        setMinimumSize(qMin(need.width() + bbui::px(4), 1600),
-                       qMin(need.height() + bbui::px(24), bbui::px(660)));
-    }
+    const bool startFluid = st.value("view/uiMode", "fluid").toString() != QLatin1String("classic");
+    setUiMode(startFluid);
     restoreWindowGeometry();
 
     m_travel = bbui::travel();
@@ -286,7 +337,7 @@ MainWindow::MainWindow(Shared* shm, QWidget* parent)
     m_layoutDirty = true;
     m_timer = new QTimer(this);
     connect(m_timer, &QTimer::timeout, this, &MainWindow::tick);
-    m_timer->start(33);
+    m_timer->start(16);
 }
 
 void MainWindow::refreshTitle()
@@ -300,6 +351,7 @@ void MainWindow::refreshTitle()
 void MainWindow::say(const QString& text, int ms)
 {
     statusBar()->showMessage(text, ms);
+    if (m_fluidMode && m_fluidView) m_fluidView->showToast(text, ms);
 }
 
 static QIcon themeSwatch(const Theme& t)
@@ -503,15 +555,20 @@ void MainWindow::updateVocalUi()
         m_vocalToggleAct->setEnabled(!m_vocalBusy);
         m_vocalToggleAct->setText(m_vocalRunning ? "&Stop vocal chain" : "&Start vocal chain");
     }
+    if (m_fluidView) m_fluidView->setVocalState(m_vocalRunning, m_vocalBusy);
 }
 
 void MainWindow::syncVocalPresetCombo()
 {
     if (!m_vocalPreset) return;
-    VocalDialog::readSavedPresetNameAsync(this, [this](const QString& name) {
+    VocalDialog::readPresetsAndStateAsync(this, [this](const QStringList& names, const QString& active) {
         if (!m_vocalPreset) return;
         QSignalBlocker b(m_vocalPreset);
-        int idx = m_vocalPreset->findData(name);
+        m_vocalPreset->clear();
+        for (const QString& pn : names) m_vocalPreset->addItem(pn, pn);
+        m_vocalPreset->insertSeparator(m_vocalPreset->count());
+        m_vocalPreset->addItem("(Custom)", QStringLiteral("Custom"));
+        int idx = m_vocalPreset->findData(active);
         if (idx < 0) idx = m_vocalPreset->findData("Custom");
         if (idx >= 0) m_vocalPreset->setCurrentIndex(idx);
     });
@@ -523,9 +580,13 @@ void MainWindow::openVocalDialog()
     connect(&dlg, &VocalDialog::presetChanged, this, [this](const QString&) {
         syncVocalPresetCombo();
     });
+    connect(&dlg, &VocalDialog::presetsUpdated, this, [this]() {
+        syncVocalPresetCombo();
+    });
     connect(&dlg, &VocalDialog::openAdvancedRackRequested, this, &MainWindow::openVocalRackUi);
     dlg.exec();
     syncVocalPresetCombo();
+    if (m_fluidView) m_fluidView->refreshVocalState();
 }
 
 void MainWindow::applyVocalRouting(bool singingOn)
@@ -958,6 +1019,13 @@ void MainWindow::buildMenus()
     eng->addAction("&Quit GUI", QKeySequence("Ctrl+Q"), this, [this] { close(); });
 
     auto* view = menuBar()->addMenu("&View");
+    m_fluidModeAct = view->addAction("&Fluid Studio Mode", QKeySequence("Ctrl+Shift+F"), this,
+                                     [this](bool on) { setUiMode(on); });
+    m_fluidModeAct->setCheckable(true);
+    m_fluidModeAct->setChecked(true);
+    m_fluidModeAct->setToolTip("Switch between modern Fluid Liquid-Tile Studio and Classic Console");
+    addAction(m_fluidModeAct);
+    view->addSeparator();
     m_presetBarAct = view->addAction("&Preset bar", this,
                                      [this](bool on) { setPresetBarVisible(on); });
     m_presetBarAct->setCheckable(true);
@@ -1042,84 +1110,105 @@ QFrame* MainWindow::buildCommandBar()
     auto* bar = new QFrame;
     bar->setProperty("role", "toolbar");
     auto* lay = new QHBoxLayout(bar);
-    lay->setContentsMargins(bbui::gapM(), bbui::gapS(), bbui::gapM(), bbui::gapS());
-    lay->setSpacing(bbui::gapS());
+    lay->setContentsMargins(bbui::gapM(), bbui::px(5), bbui::gapM(), bbui::px(5));
+    lay->setSpacing(bbui::gapM());
 
-    auto addTool = [&](const QString& text, const QString& tip, bool checkable) {
+    auto makeGroup = [&]() -> std::pair<QFrame*, QHBoxLayout*> {
+        auto* f = new QFrame;
+        f->setProperty("role", "toolGroup");
+        auto* l = new QHBoxLayout(f);
+        l->setContentsMargins(bbui::px(4), bbui::px(3), bbui::px(4), bbui::px(3));
+        l->setSpacing(bbui::gapXS());
+        lay->addWidget(f);
+        return { f, l };
+    };
+    auto addTool = [&](QHBoxLayout* parentLay, const QString& text, const QString& tip, bool checkable) {
         auto* b = new QPushButton(text);
         b->setProperty("role", "toolbtn");
         b->setFixedHeight(bbui::rowH());
         b->setCheckable(checkable);
         b->setToolTip(tip);
-        lay->addWidget(b);
+        parentLay->addWidget(b);
         return b;
     };
-    auto addSep = [&]() {
-        auto* s = new QFrame;
-        s->setProperty("role", "vsep");
-        s->setFixedHeight(bbui::rowH() - bbui::px(4));
-        lay->addWidget(s);
-    };
 
-    m_toolApps   = addTool("Apps", "Per-application audio routing (Ctrl+Shift+A)", false);
-    m_toolStream = addTool("Stream", "Discord screen-share stream bus & auto-level", true);
-    m_toolDuck   = addTool("Duck", "Sidechain ducking (Ctrl+D)", true);
-    m_toolAlign  = addTool("Align", "Time alignment & Bluetooth latency sync (Ctrl+T)", false);
-    m_toolCheck  = addTool("Check", "Check setup for hidden routing or latency issues", false);
+    // --- Brand + live engine telemetry pill -------------------------------
+    {
+        auto* brand = makeLabel("BETTERBANANA", "brand", Qt::AlignLeft | Qt::AlignVCenter);
+        lay->addWidget(brand);
+        m_enginePill = makeLabel("Engine...", "enginePill", Qt::AlignCenter);
+        m_enginePill->setProperty("live", true);
+        lay->addWidget(m_enginePill);
+    }
 
-    connect(m_toolApps, &QPushButton::clicked, this, &MainWindow::openAppsDialog);
-    connect(m_toolStream, &QPushButton::clicked, this, [this] {
-        openStreamDialog();
-        refreshToolbarState();
-    });
-    connect(m_toolDuck, &QPushButton::clicked, this, [this] {
-        openDuckDialog();
-        refreshToolbarState();
-    });
-    connect(m_toolAlign, &QPushButton::clicked, this, &MainWindow::openAlignDialog);
-    connect(m_toolCheck, &QPushButton::clicked, this, &MainWindow::openDiagnoseDialog);
+    // --- Studio tools bay -------------------------------------------------
+    {
+        auto [grp, gl] = makeGroup();
+        Q_UNUSED(grp);
+        m_toolApps   = addTool(gl, "Apps", "Per-application audio routing (Ctrl+Shift+A)", false);
+        m_toolStream = addTool(gl, "Stream", "Discord screen-share stream bus & auto-level", true);
+        m_toolDuck   = addTool(gl, "Duck", "Sidechain ducking (Ctrl+D)", true);
+        m_toolAlign  = addTool(gl, "Align", "Time alignment & Bluetooth latency sync (Ctrl+T)", false);
+        m_toolCheck  = addTool(gl, "Check", "Check setup for hidden routing or latency issues", false);
 
-    addSep();
-
-    m_vocalBtn = new QPushButton("Vocal Chain");
-    m_vocalBtn->setCheckable(true);
-    m_vocalBtn->setProperty("role", "eq");
-    m_vocalBtn->setFixedHeight(bbui::rowH());
-    m_vocalBtn->setToolTip("Start/stop the Carla LV2 vocal chain on Cable 2 (HW IN 3).\n"
-                           "Left-click: toggle service (+ auto-switch mic routing).\n"
-                           "Right-click: options.");
-    m_vocalBtn->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(m_vocalBtn, &QPushButton::clicked, this, &MainWindow::toggleVocalChain);
-    connect(m_vocalBtn, &QPushButton::customContextMenuRequested, this,
-            [this](const QPoint& pos) { showVocalMenu(m_vocalBtn->mapToGlobal(pos)); });
-    lay->addWidget(m_vocalBtn);
-
-    m_vocalPreset = new QComboBox;
-    m_vocalPreset->setFixedHeight(bbui::rowH());
-    m_vocalPreset->setMinimumWidth(bbui::px(124));
-    m_vocalPreset->setToolTip("Switch vocal sound preset live (zero audio dropout)");
-    for (const QString& pn : VocalDialog::presetNames()) m_vocalPreset->addItem(pn, pn);
-    m_vocalPreset->insertSeparator(m_vocalPreset->count());
-    m_vocalPreset->addItem("(Custom)", QStringLiteral("Custom"));
-    connect(m_vocalPreset, &QComboBox::currentIndexChanged, this, [this] {
-        const QString name = m_vocalPreset->currentData().toString();
-        if (name == QLatin1String("Custom") || name.isEmpty()) return;
-        VocalDialog::sendPresetAsync(name, this, [this, name](bool ok, const QString& err) {
-            if (ok) say(QString("Vocal preset: %1").arg(name), 3500);
-            else    say("Could not switch vocal preset: " + err, 5000);
+        connect(m_toolApps, &QPushButton::clicked, this, &MainWindow::openAppsDialog);
+        connect(m_toolStream, &QPushButton::clicked, this, [this] {
+            openStreamDialog();
+            refreshToolbarState();
         });
-    });
-    lay->addWidget(m_vocalPreset);
+        connect(m_toolDuck, &QPushButton::clicked, this, [this] {
+            openDuckDialog();
+            refreshToolbarState();
+        });
+        connect(m_toolAlign, &QPushButton::clicked, this, &MainWindow::openAlignDialog);
+        connect(m_toolCheck, &QPushButton::clicked, this, &MainWindow::openDiagnoseDialog);
+    }
 
-    m_vocalGuiBtn = new QPushButton("Tune...");
-    m_vocalGuiBtn->setProperty("role", "preset");
-    m_vocalGuiBtn->setFixedHeight(bbui::rowH());
-    m_vocalGuiBtn->setToolTip("Adjust Warmth, Clarity, Compression, De-Esser, Reverb, Slapback, and Auto-Tune live");
-    connect(m_vocalGuiBtn, &QPushButton::clicked, this, &MainWindow::openVocalDialog);
-    lay->addWidget(m_vocalGuiBtn);
+    // --- Carla LV2 Vocal Rack bay -----------------------------------------
+    {
+        auto [grp, vl] = makeGroup();
+        Q_UNUSED(grp);
+        m_vocalBtn = new QPushButton("Vocal Chain");
+        m_vocalBtn->setCheckable(true);
+        m_vocalBtn->setProperty("role", "eq");
+        m_vocalBtn->setFixedHeight(bbui::rowH());
+        m_vocalBtn->setToolTip("Start/stop the Carla LV2 vocal chain on Cable 2 (HW IN 3).\n"
+                               "Left-click: toggle service (+ auto-switch mic routing).\n"
+                               "Right-click: options.");
+        m_vocalBtn->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(m_vocalBtn, &QPushButton::clicked, this, &MainWindow::toggleVocalChain);
+        connect(m_vocalBtn, &QPushButton::customContextMenuRequested, this,
+                [this](const QPoint& pos) { showVocalMenu(m_vocalBtn->mapToGlobal(pos)); });
+        vl->addWidget(m_vocalBtn);
+
+        m_vocalPreset = new QComboBox;
+        m_vocalPreset->setFixedHeight(bbui::rowH());
+        m_vocalPreset->setMinimumWidth(bbui::px(130));
+        m_vocalPreset->setToolTip("Switch vocal sound preset live (zero audio dropout)");
+        for (const QString& pn : VocalDialog::presetNames()) m_vocalPreset->addItem(pn, pn);
+        m_vocalPreset->insertSeparator(m_vocalPreset->count());
+        m_vocalPreset->addItem("(Custom)", QStringLiteral("Custom"));
+        connect(m_vocalPreset, &QComboBox::currentIndexChanged, this, [this] {
+            const QString name = m_vocalPreset->currentData().toString();
+            if (name == QLatin1String("Custom") || name.isEmpty()) return;
+            VocalDialog::sendPresetAsync(name, this, [this, name](bool ok, const QString& err) {
+                if (ok) say(QString("Vocal preset: %1").arg(name), 3500);
+                else    say("Could not switch vocal preset: " + err, 5000);
+            });
+        });
+        vl->addWidget(m_vocalPreset);
+
+        m_vocalGuiBtn = new QPushButton("Tune...");
+        m_vocalGuiBtn->setProperty("role", "preset");
+        m_vocalGuiBtn->setFixedHeight(bbui::rowH());
+        m_vocalGuiBtn->setToolTip("Open Vocal Rack Studio (Gate, Trim, Compression, De-Esser, Plate Reverb, Auto-Tune & live meters)");
+        connect(m_vocalGuiBtn, &QPushButton::clicked, this, &MainWindow::openVocalDialog);
+        vl->addWidget(m_vocalGuiBtn);
+    }
 
     lay->addStretch(1);
 
+    // --- Alerts & View bay ------------------------------------------------
     m_clipBtn = new QPushButton("Clips");
     m_clipBtn->setProperty("role", "clipbtn");
     m_clipBtn->setCheckable(true);
@@ -1132,17 +1221,127 @@ QFrame* MainWindow::buildCommandBar()
     });
     lay->addWidget(m_clipBtn);
 
-    addSep();
+    {
+        auto [grp, viewL] = makeGroup();
+        Q_UNUSED(grp);
+        m_dspToggleBtn = addTool(viewL, "DSP", "Show/hide Gate, Comp, Audibility, and Tone EQ knobs (Ctrl+Shift+D)", true);
+        m_dspToggleBtn->setChecked(true);
+        connect(m_dspToggleBtn, &QPushButton::toggled, this, &MainWindow::setStripDspVisible);
 
-    m_dspToggleBtn = addTool("DSP", "Show/hide Gate, Comp, Audibility, and Tone EQ knobs (Ctrl+Shift+D)", true);
-    m_dspToggleBtn->setChecked(true);
-    connect(m_dspToggleBtn, &QPushButton::toggled, this, &MainWindow::setStripDspVisible);
-
-    m_recToggleBtn = addTool("Recorder", "Show/hide bottom tape recorder & player (Ctrl+R)", true);
-    m_recToggleBtn->setChecked(true);
-    connect(m_recToggleBtn, &QPushButton::toggled, this, &MainWindow::setRecorderVisible);
+        m_recToggleBtn = addTool(viewL, "Recorder", "Show/hide bottom tape recorder & player (Ctrl+R)", true);
+        m_recToggleBtn->setChecked(true);
+        connect(m_recToggleBtn, &QPushButton::toggled, this, &MainWindow::setRecorderVisible);
+    }
 
     return bar;
+}
+
+void MainWindow::setUiMode(bool fluid)
+{
+    m_fluidMode = fluid;
+    QSettings("betterbanana", "gui").setValue("view/uiMode", fluid ? "fluid" : "classic");
+    if (m_fluidModeAct && m_fluidModeAct->isChecked() != fluid) {
+        QSignalBlocker b(m_fluidModeAct);
+        m_fluidModeAct->setChecked(fluid);
+    }
+    if (m_viewStack) m_viewStack->setCurrentIndex(fluid ? 0 : 1);
+    menuBar()->setVisible(!fluid);
+    statusBar()->setVisible(!fluid);
+
+    if (fluid && m_fluidView) {
+        const bool showDeck = QSettings("betterbanana", "gui").value("view/fluidRecorder", false).toBool();
+        if (m_recContainer) m_recContainer->setVisible(showDeck);
+        m_fluidView->setRecorderButtonChecked(showDeck);
+        setMinimumSize(m_fluidView->minimumRecommendedSize());
+        m_fluidView->syncFromShm();
+        m_fluidView->refreshVocalState();
+    } else if (m_central) {
+        const bool showRec = QSettings("betterbanana", "gui").value("view/showRecorder", true).toBool();
+        if (m_recContainer) m_recContainer->setVisible(showRec);
+        QSize need = m_central->minimumSizeHint().expandedTo(m_central->sizeHint());
+        if (m_recorder && m_recContainer && m_recContainer->isVisible())
+            need.rheight() += m_recorder->sizeHint().height();
+        if (m_commandBar) need.rheight() += m_commandBar->sizeHint().height();
+        setMinimumSize(qMin(need.width() + bbui::px(4), 1600),
+                       qMin(need.height() + bbui::px(24), bbui::px(660)));
+        m_layoutDirty = true;
+    }
+}
+
+void MainWindow::showStudioMenu(const QPoint& globalPos)
+{
+    QMenu m(this);
+    m.addAction("Switch to &Classic Console   (Ctrl+Shift+F)", this, [this] {
+        setUiMode(false);
+    });
+    m.addSeparator();
+    m.addAction("&Applications Router...", this, &MainWindow::openAppsDialog);
+    m.addAction("Discord &Stream Setup...", this, &MainWindow::openStreamDialog);
+    m.addAction("Sidechain &Ducking...", this, &MainWindow::openDuckDialog);
+    m.addAction("&Time Alignment...", this, &MainWindow::openAlignDialog);
+    m.addAction("&Check Setup...", this, &MainWindow::openDiagnoseDialog);
+    m.addAction("&VBAN Streams...", this, &MainWindow::openVbanDialog);
+    m.addAction("Full &Vocal Chain Rack...", this, &MainWindow::openVocalDialog);
+    m.addAction("Open &Carla Rack UI...", this, &MainWindow::openVocalRackUi);
+
+    m.addSeparator();
+    auto* themeMenu = m.addMenu("&Theme");
+    const auto& themes = builtinThemes();
+    for (int i = 0; i < themes.size(); ++i) {
+        QAction* a = themeMenu->addAction(themeSwatch(themes[i]), themes[i].name, this,
+                                          [this, i] { applyTheme(i); });
+        a->setCheckable(true);
+        a->setChecked(i == themeIndex());
+    }
+
+    auto* presets = m.addMenu("Mix &Presets");
+    presets->addAction("&Save Mix Preset...", this, &MainWindow::savePresetAs);
+    presets->addAction("&Load Mix Preset...", this, [this] {
+        const QString f = QFileDialog::getOpenFileName(this, "Load preset",
+                              QString::fromStdString(presets_path()), "Presets (*.bbp)");
+        if (!f.isEmpty() && loadPresetFile(f)) say("Loaded " + QFileInfo(f).completeBaseName());
+    });
+    const QStringList files = QDir(QString::fromStdString(presets_path()))
+                                  .entryList({ "*.bbp" }, QDir::Files, QDir::Name);
+    if (!files.isEmpty()) {
+        presets->addSeparator();
+        for (const QString& f : files) {
+            const QString name = QFileInfo(f).completeBaseName();
+            const QString path = QString::fromStdString(preset_path_for(name.toStdString()));
+            QAction* a = presets->addAction(name, this, [this, name, path] {
+                if (loadPresetFile(path)) say("Loaded \"" + name + "\"");
+            });
+            a->setCheckable(true);
+            a->setChecked(name == m_presetName);
+        }
+    }
+
+    m.addSeparator();
+    m.addAction("&Refresh Devices", this, &MainWindow::refreshDevices);
+    m.addAction(m_engineLive ? "Rest&art Audio Engine..." : "St&art Audio Engine...",
+                this, &MainWindow::restartEngine);
+    m.addAction("&About BetterBanana", this, &MainWindow::showAbout);
+    m.exec(globalPos);
+}
+
+void MainWindow::showThemeMenu(const QPoint& globalPos)
+{
+    QMenu m(this);
+    const auto& themes = builtinThemes();
+    bool addedLightSep = false;
+    for (int i = 0; i < themes.size(); ++i) {
+        if (i > 0 && !themes[i].dark && !addedLightSep && themes[i - 1].dark) {
+            m.addSeparator();
+            addedLightSep = true;
+        }
+        QAction* a = m.addAction(themeSwatch(themes[i]), themes[i].name, this, [this, i] {
+            applyTheme(i);
+            say(QString("Theme \u2192 %1").arg(theme().name), 2200);
+        });
+        a->setCheckable(true);
+        a->setChecked(i == themeIndex());
+    }
+    m.exec(globalPos);
 }
 
 void MainWindow::setStripDspVisible(bool on)
@@ -1163,7 +1362,7 @@ void MainWindow::setStripDspVisible(bool on)
 
 void MainWindow::setRecorderVisible(bool on)
 {
-    QSettings("betterbanana", "gui").setValue("view/showRecorder", on);
+    QSettings("betterbanana", "gui").setValue(m_fluidMode ? "view/fluidRecorder" : "view/showRecorder", on);
     if (m_recAct && m_recAct->isChecked() != on) {
         QSignalBlocker blk(m_recAct);
         m_recAct->setChecked(on);
@@ -1173,6 +1372,7 @@ void MainWindow::setRecorderVisible(bool on)
         m_recToggleBtn->setChecked(on);
     }
     if (m_recContainer) m_recContainer->setVisible(on);
+    if (m_fluidView) m_fluidView->setRecorderButtonChecked(on);
     m_consoleChrome = 0;
     m_layoutDirty = true;
 }
@@ -1294,6 +1494,7 @@ void MainWindow::applyTheme(int index)
     qApp->setStyleSheet(buildStyleSheet(theme()));
     if (index >= 0 && index < m_themeActions.size()) m_themeActions[index]->setChecked(true);
     QSettings("betterbanana", "gui").setValue("theme", index);
+    if (m_fluidView) m_fluidView->applyThemeStyles();
     for (QWidget* w : findChildren<QWidget*>()) w->update();
     update();
     m_layoutDirty = true;
@@ -1313,6 +1514,10 @@ void MainWindow::readRouting()
     for (int b = 0; b < kPhysBuses; ++b) {
         m_busOut[b] = QString::fromUtf8(out[b]);
         m_buses[b]->setDeviceValue(m_busOut[b]);
+    }
+    if (m_fluidView) {
+        m_fluidView->setCurrentDevices(m_hwIn, m_busOut);
+        m_fluidView->syncFromShm();
     }
 }
 
@@ -1518,8 +1723,8 @@ void MainWindow::rebuildPresetBar()
     const QString dir = QString::fromStdString(presets_path());
     const QStringList files = QDir(dir).entryList({ "*.bbp" }, QDir::Files, QDir::Name);
 
-    auto* cap = new QLabel("PRESET");
-    cap->setProperty("role", "caption");
+    auto* cap = new QLabel("MIX PRESETS");
+    cap->setProperty("role", "tag");
     m_presetLay->addWidget(cap);
 
     if (files.isEmpty()) {
@@ -1955,6 +2160,14 @@ void MainWindow::refreshDevicesAsync(std::function<void()> onDone)
         for (int i = 0; i < kHwStrips; ++i) m_strips[i]->setDeviceList(srcIds, srcLabels);
         for (int b = 0; b < kPhysBuses; ++b) m_buses[b]->setDeviceList(sinkIds, sinkLabels);
         readRouting();
+        if (m_fluidView) {
+            QVector<QPair<QString, QString>> srcPairs, sinkPairs;
+            srcPairs.reserve(srcIds.size());
+            for (int i = 0; i < srcIds.size(); ++i) srcPairs.push_back({ srcIds[i], srcLabels[i] });
+            sinkPairs.reserve(sinkIds.size());
+            for (int b = 0; b < sinkIds.size(); ++b) sinkPairs.push_back({ sinkIds[b], sinkLabels[b] });
+            m_fluidView->setDeviceChoices(srcPairs, sinkPairs, m_hwIn, m_busOut);
+        }
         say(QString("%1 capture / %2 playback devices")
                 .arg(srcIds.size() - kCables).arg(sinkIds.size()));
         if (*cb) (*cb)();
@@ -2107,7 +2320,7 @@ void MainWindow::tick()
     const uint32_t hb = m_shm->engine_heartbeat.load(std::memory_order_relaxed);
     if (hb == m_lastHeartbeat) ++m_stallTicks; else m_stallTicks = 0;
     m_lastHeartbeat = hb;
-    const bool live = m_stallTicks < 30;
+    const bool live = m_stallTicks < 60;
     if (live != m_engineLive) {
         m_engineLive = live;
         m_alert->setText(live ? QString()
@@ -2119,19 +2332,21 @@ void MainWindow::tick()
         refreshCardStates();
     }
 
-    if (++m_alignTicks >= 60) { m_alignTicks = 0; watchAlignment(); }
-    if (++m_ruleTicks >= 30) { m_ruleTicks = 0; applyAppRules(); }
-    if (++m_vocalTicks >= 60) { m_vocalTicks = 0; refreshVocalStatus(); }
-    if (m_ruleBusy && ++m_ruleWait > 300) { m_ruleWait = 0; m_ruleBusy = false; ++m_ruleRound; }
+    if (++m_alignTicks >= 120) { m_alignTicks = 0; watchAlignment(); }
+    if (++m_ruleTicks >= 60)   { m_ruleTicks = 0; applyAppRules(); }
+    if (++m_vocalTicks >= 120) { m_vocalTicks = 0; refreshVocalStatus(); }
+    if (m_ruleBusy && ++m_ruleWait > 600) { m_ruleWait = 0; m_ruleBusy = false; ++m_ruleRound; }
     if (!m_ruleBusy) m_ruleWait = 0;
 
-    if (m_engineLive) {
+    if (m_fluidMode && m_fluidView) {
+        m_fluidView->tick(m_engineLive);
+    } else if (m_engineLive) {
         for (auto* s : m_strips) s->refreshMeters();
         for (auto* b : m_buses)  b->refreshMeters();
     }
-    m_recorder->refresh();
+    if (m_recorder && m_recorder->isVisible()) m_recorder->refresh();
 
-    if (++m_syncTicks >= 15) {
+    if (++m_syncTicks >= 30) {
         m_syncTicks = 0;
         for (auto* s : m_strips) s->pullFromShm();
         for (auto* b : m_buses)  b->pullFromShm();
@@ -2139,7 +2354,7 @@ void MainWindow::tick()
         refreshToolbarState();
     }
 
-    if (++m_undoTicks >= 12) {
+    if (++m_undoTicks >= 24) {
         m_undoTicks = 0;
         snapshotTick();
     }
@@ -2151,6 +2366,15 @@ void MainWindow::tick()
               .arg(m_shm->engine_pid.load())
         : QString("engine not responding");
     if (m_status->text() != txt) m_status->setText(txt);
+    if (m_enginePill) {
+        const QString pill = live
+            ? QString("\u25CF %1 kHz \u00B7 %2%")
+                  .arg(m_shm->samplerate.load() / 1000.0, 0, 'f', 1)
+                  .arg(m_shm->dsp_load.load() / 10.0, 0, 'f', 1)
+            : QStringLiteral("\u25CB Offline");
+        if (m_enginePill->text() != pill) m_enginePill->setText(pill);
+        restyle(m_enginePill, "live", live);
+    }
 
     const int tidx = themeIndex();
     if (live != m_statusLive || tidx != m_statusTheme) {
@@ -2165,7 +2389,7 @@ void MainWindow::tick()
         }
     }
 
-    if (++m_stateTicks >= 15) { m_stateTicks = 0; refreshCardStates(); }
+    if (++m_stateTicks >= 30) { m_stateTicks = 0; refreshCardStates(); }
 
     if (!m_strips.isEmpty()) {
         if (m_consoleChrome == 0 && m_central)

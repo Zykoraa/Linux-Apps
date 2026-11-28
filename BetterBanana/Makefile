@@ -29,20 +29,21 @@ HDRS     := common/protocol.h common/preset.h common/eqprofile.h common/fxpreset
 GUI_HDRS := gui/approute.h gui/mainwindow.h gui/stripwidget.h gui/buswidget.h \
             gui/recorderwidget.h gui/dialogs.h gui/aligndialog.h gui/diagnosedialog.h \
             gui/pactl.h gui/uihelpers.h gui/eqdialog.h gui/fxdialog.h gui/calibdialog.h \
-            gui/vocaldialog.h gui/theme.h gui/knob.h gui/widgets.h gui/color.h gui/metrics.h \
-            gui/dialogbits.h
+            gui/vocaldialog.h gui/fluidview.h gui/flowstage.h gui/theme.h gui/knob.h \
+            gui/widgets.h gui/color.h gui/metrics.h gui/dialogbits.h
 GUI_CORE_SRCS := gui/mainwindow.cpp gui/stripwidget.cpp gui/buswidget.cpp \
                  gui/recorderwidget.cpp gui/dialogs.cpp gui/aligndialog.cpp \
                  gui/diagnosedialog.cpp gui/pactl.cpp gui/eqdialog.cpp gui/fxdialog.cpp \
-                 gui/calibdialog.cpp gui/vocaldialog.cpp gui/widgets.cpp gui/theme.cpp \
-                 gui/knob.cpp gui/dialogbits.cpp
+                 gui/calibdialog.cpp gui/vocaldialog.cpp gui/fluidview.cpp gui/flowstage.cpp \
+                 gui/widgets.cpp gui/theme.cpp gui/knob.cpp gui/dialogbits.cpp
 GUI_MOCS := $(BUILD)/moc_mainwindow.cpp $(BUILD)/moc_stripwidget.cpp \
             $(BUILD)/moc_buswidget.cpp $(BUILD)/moc_recorderwidget.cpp \
             $(BUILD)/moc_dialogs.cpp $(BUILD)/moc_aligndialog.cpp \
             $(BUILD)/moc_diagnosedialog.cpp $(BUILD)/moc_eqdialog.cpp \
             $(BUILD)/moc_fxdialog.cpp $(BUILD)/moc_calibdialog.cpp \
-            $(BUILD)/moc_vocaldialog.cpp $(BUILD)/moc_knob.cpp
-VERSION := 0.3.1
+            $(BUILD)/moc_vocaldialog.cpp $(BUILD)/moc_fluidview.cpp $(BUILD)/moc_flowstage.cpp \
+            $(BUILD)/moc_knob.cpp
+VERSION := 0.4.0
 CXXFLAGS ?= -O2
 BB_CXXFLAGS := $(CXXFLAGS) -std=c++20 -DBB_VERSION='"$(VERSION)"' -Wall -Wextra -Wno-unused-parameter -ffp-contract=fast -Wno-missing-field-initializers
 PW_CF    := $(shell pkg-config --cflags libpipewire-0.3)
@@ -221,6 +222,12 @@ $(BUILD)/moc_calibdialog.cpp: gui/calibdialog.h | $(BUILD)
 	$(MOC) $< -o $@
 
 $(BUILD)/moc_vocaldialog.cpp: gui/vocaldialog.h | $(BUILD)
+	$(MOC) $< -o $@
+
+$(BUILD)/moc_fluidview.cpp: gui/fluidview.h | $(BUILD)
+	$(MOC) $< -o $@
+
+$(BUILD)/moc_flowstage.cpp: gui/flowstage.h | $(BUILD)
 	$(MOC) $< -o $@
 
 $(BUILD)/bb-gui: gui/main.cpp $(GUI_CORE_SRCS) $(GUI_MOCS) \
