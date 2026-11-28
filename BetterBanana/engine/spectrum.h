@@ -60,6 +60,26 @@ struct SpecTap {
 // costs about n trig calls for the whole transform - a few tens of microseconds
 // - and avoids the phase drift a recurrence accumulates over twelve stages.
 // ---------------------------------------------------------------------------
+struct FftTwiddles {
+    static constexpr int kMaxN = 8192;
+    float cos_t[kMaxN / 2];
+    float sin_t[kMaxN / 2];
+    FftTwiddles()
+    {
+        const double step = -2.0 * M_PI / kMaxN;
+        for (int i = 0; i < kMaxN / 2; ++i) {
+            cos_t[i] = (float)std::cos(step * i);
+            sin_t[i] = (float)std::sin(step * i);
+        }
+    }
+};
+
+inline const FftTwiddles& fft_twiddles()
+{
+    static const FftTwiddles kTab;
+    return kTab;
+}
+
 inline void fft(float* re, float* im, int n)
 {
     // Bit-reversal permutation.
@@ -72,12 +92,15 @@ inline void fft(float* re, float* im, int n)
             t = im[i]; im[i] = im[j]; im[j] = t;
         }
     }
+    const bool use_lut = (n <= FftTwiddles::kMaxN) && (n > 0) && ((n & (n - 1)) == 0);
+    const FftTwiddles& tab = fft_twiddles();
     for (int len = 2; len <= n; len <<= 1) {
         const double ang = -2.0 * M_PI / len;
         const int half = len >> 1;
+        const int stride = use_lut ? (FftTwiddles::kMaxN / len) : 0;
         for (int j = 0; j < half; ++j) {
-            const float wr = (float)std::cos(ang * j);
-            const float wi = (float)std::sin(ang * j);
+            const float wr = use_lut ? tab.cos_t[j * stride] : (float)std::cos(ang * j);
+            const float wi = use_lut ? tab.sin_t[j * stride] : (float)std::sin(ang * j);
             for (int i = 0; i < n; i += len) {
                 const int a = i + j, b = a + half;
                 const float xr = re[b] * wr - im[b] * wi;

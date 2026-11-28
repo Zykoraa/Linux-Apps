@@ -36,16 +36,34 @@ Environment:
     BB_HEALTH_STATE        snapshot path
 """
 import os
+import shutil
 import subprocess
 import sys
 import time
+
+
+def resolve_bbctl():
+    env = os.environ.get("BB_HEALTH_BBCTL")
+    if env:
+        return env
+    found = shutil.which("bb-ctl")
+    if found:
+        return found
+    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bb-ctl")
+    if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+        return sibling
+    return os.path.expanduser("~/.local/bin/bb-ctl")
+
 
 INTERVAL = float(os.environ.get("BB_HEALTH_INTERVAL", "5"))
 SNAP_EVERY = float(os.environ.get("BB_HEALTH_SNAPSHOT", "60"))
 COOLDOWN = float(os.environ.get("BB_HEALTH_COOLDOWN", "60"))
 MAX_REPAIRS = int(os.environ.get("BB_HEALTH_MAX_REPAIRS", "4"))
-BBCTL = os.environ.get("BB_HEALTH_BBCTL", os.path.expanduser("~/.local/bin/bb-ctl"))
-CONFIG_DIR = os.path.expanduser("~/.config/betterbanana")
+BBCTL = resolve_bbctl()
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "betterbanana",
+)
 STATE = os.environ.get("BB_HEALTH_STATE", os.path.join(CONFIG_DIR, "lastgood.bbp"))
 DEFAULTS = os.path.join(CONFIG_DIR, "lastgood-defaults")
 # Written by the mixer while it restarts the engine on purpose; see inhibited().
@@ -100,7 +118,12 @@ def nodes_present():
 def snapshot(last_status):
     """Save config if it looks healthy and has changed since the last snapshot."""
     status = out(BBCTL, "status")
-    if not status.strip() or status == last_status:
+    if not status.strip():
+        return last_status
+    # First line carries engine pid / heartbeat / dsp load which tick continuously;
+    # compare the steady configuration lines instead.
+    stable_status = "\n".join(status.splitlines()[1:])
+    if stable_status == last_status:
         return last_status
     r = run(BBCTL, "preset", "save", STATE)
     if not r or r.returncode != 0:
@@ -113,7 +136,7 @@ def snapshot(last_status):
                 f.write(f"{sink}\n{source}\n")
         except OSError as e:
             log(f"could not write defaults: {e}")
-    return status
+    return stable_status
 
 
 def restore():
@@ -196,13 +219,13 @@ def main():
                     if failures:
                         log("engine healthy again")
                     failures = 0
-                    now = time.time()
+                    now = time.monotonic()
                     if now - last_snap >= SNAP_EVERY:
                         last_snap = now
                         last_status = snapshot(last_status)
 
                 if missing_streak >= 2:
-                    now = time.time()
+                    now = time.monotonic()
                     if failures >= MAX_REPAIRS:
                         # Stop hammering something that is genuinely broken.
                         if now - last_repair >= COOLDOWN * 10:

@@ -1,0 +1,13 @@
+[Unit]
+Description=BetterBanana vocal chain (Carla LV2)
+After=pipewire.service betterbanana-engine.service
+PartOf=pipewire.service betterbanana-engine.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/bb-vocal-chain run-headless
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

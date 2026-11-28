@@ -249,6 +249,45 @@ int main()
         }
     }
 
+    std::printf("\n[inline comments, case-insensitivity & Flat file load]\n");
+    {
+        EqProfile p = eq_parse_apo(
+            "Preamp: -2.0 dB # trim headroom\n"
+            "Filter 1: ON LS 6DB Fc 120 Hz Gain 3.0 dB # warm shelf\n"
+            "Filter 2: ON PK Fc 1000 Hz Gain -4.0 dB BW oct 1.5 # Q tweak\n");
+        chk(p.bands.size() == 2, "two filters with inline # comments parse",
+            double(p.bands.size()), 2, 0);
+        near(p.bands[0].q, 0.5, 1e-3, "lowercase 6DB slope accepted");
+        chk(p.bands[1].q > 0.5f && p.bands[1].q < 1.2f, "lowercase bw oct converts cleanly",
+            p.bands[1].q, 0.9, 0.4);
+
+        const char* fpath = "/tmp/bb-test-flat.txt";
+        EqProfile flat; flat.preamp = 0.0f;
+        yes(eq_write_file(flat, fpath), "Flat profile writes");
+        EqProfile flatRead;
+        yes(eq_read_file(flatRead, fpath), "eq_read_file accepts valid Flat profile (Preamp: 0.0 dB)");
+        std::remove(fpath);
+
+        // Enabled shelves/filters beat disabled bands when fitting > kEqBands.
+        EqProfile mix;
+        for (int i = 0; i < 14; ++i) {
+            EqBand b; b.freq = 100.0f + i * 100.0f; b.gain = 5.0f; b.on = true;
+            mix.bands.push_back(b);
+        }
+        mix.bands[0].on = false;
+        mix.bands[0].gain = 12.0f;
+        mix.bands[13].type = kEqLowShelf;
+        mix.bands[13].gain = 2.0f;
+        const auto fitted = eq_fit_bands(mix.bands);
+        bool hasShelf = false, hasDisabled = false;
+        for (const EqBand& b : fitted) {
+            if (b.type == kEqLowShelf) hasShelf = true;
+            if (!b.on) hasDisabled = true;
+        }
+        yes(hasShelf, "enabled shelf survives trimming");
+        yes(!hasDisabled, "disabled high-gain band yields to enabled bands");
+    }
+
     std::printf("\n%s (%d failure%s)\n\n", fails ? "FAILED" : "ALL PASSED", fails, fails == 1 ? "" : "s");
     return fails ? 1 : 0;
 }

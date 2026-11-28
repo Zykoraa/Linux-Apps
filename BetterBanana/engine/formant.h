@@ -56,8 +56,9 @@ struct FormantShifter {
 
     void configure()
     {
+        // Periodic Hann sums cleanly at 4x overlap (kOla = 1 / 1.5).
         for (int i = 0; i < kFmtN; ++i)
-            win[i] = 0.5f * (1.0f - std::cos(2.0f * kPi * i / (kFmtN - 1)));
+            win[i] = 0.5f * (1.0f - std::cos(2.0f * kPi * i / kFmtN));
         reset();
         ready = true;
     }
@@ -71,6 +72,7 @@ struct FormantShifter {
     // `semitones` is how far the envelope moves, positive being up.
     void set_shift(float semitones)
     {
+        if (!std::isfinite(semitones)) semitones = 0.0f;
         const bool was = active;
         active = std::fabs(semitones) > 0.01f;
         ratio = std::pow(2.0f, clampf(semitones, -12.0f, 12.0f) / 12.0f);

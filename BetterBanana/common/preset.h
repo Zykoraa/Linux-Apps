@@ -13,6 +13,10 @@
 
 #include <unistd.h>
 #include <sys/stat.h>
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
@@ -36,13 +40,19 @@ constexpr int kPresetVersion = 10;
 
 inline float clamp_send(double db)
 {
-    if (!(db > kSendOffDb)) return kSendOffDb;     // also catches NaN
+    if (!(db > kSendOffDb)) return kSendOffDb;     // also catches NaN and -Inf
     return db > kSendMaxDb ? kSendMaxDb : (float)db;
 }
 
 inline float clamp_range(double v, float lo, float hi, float dflt)
 {
-    if (!(v == v)) return dflt;                    // NaN
+    if (std::isnan(v)) return dflt;                // NaN -> default; +/-Inf clamps to [lo, hi]
+    return v < lo ? lo : v > hi ? hi : (float)v;
+}
+
+inline float clamp_finite(double v, float lo, float hi, float dflt)
+{
+    if (!std::isfinite(v)) return dflt;
     return v < lo ? lo : v > hi ? hi : (float)v;
 }
 
@@ -50,7 +60,7 @@ inline float clamp_range(double v, float lo, float hi, float dflt)
 // than it can hold, whether by hand-editing or by coming from a future version.
 inline float clamp_delay(double ms)
 {
-    if (!(ms > 0.0)) return 0.0f;
+    if (!(ms > 0.0)) return 0.0f;                  // also catches NaN and -Inf
     return ms > 500.0 ? 500.0f : (float)ms;
 }
 
@@ -166,9 +176,9 @@ inline bool read_band(EqParams& p, int k, const char* val)
     int type = kEqPeak, on = 1;
     const int got = sscanf(val, "%f %f %f %d %d", &g, &f, &q, &type, &on);
     if (got < 3) return false;
-    p.gain[k].store(g);
-    p.freq[k].store(f);
-    p.q[k].store(q);
+    p.gain[k].store(clamp_finite(g, -24.0f, 24.0f, 0.0f));
+    p.freq[k].store(clamp_finite(f, 10.0f, 24000.0f, kEqDefaultFreq[k]));
+    p.q[k].store(clamp_finite(q, 0.1f, 20.0f, 1.0f));
     p.type[k].store(got >= 4 && type >= 0 && type < kEqTypeCount ? type : kEqPeak);
     p.band_on[k].store(got >= 5 ? (on ? 1 : 0) : 1);
     return true;
@@ -202,38 +212,50 @@ inline bool read_fx(VoiceFx& p, const char* what, const char* val)
     float a = 0, b = 0, c = 0;
     int   ia = 0, ib = 0;
     if      (!std::strcmp(what, "on"))    p.on.store(atoi(val) ? 1 : 0);
-    else if (!std::strcmp(what, "pitch")) p.pitch.store(atof(val));
+    else if (!std::strcmp(what, "pitch")) p.pitch.store(clamp_finite(atof(val), -12.0f, 12.0f, 0.0f));
     else if (!std::strcmp(what, "formant")) {
         if (sscanf(val, "%d %f", &ia, &a) != 2) return false;
-        p.formant_on.store(ia ? 1 : 0); p.formant.store(a);
+        p.formant_on.store(ia ? 1 : 0);
+        p.formant.store(clamp_finite(a, -12.0f, 12.0f, 0.0f));
     }
-    else if (!std::strcmp(what, "drive")) p.drive.store(atof(val));
-    else if (!std::strcmp(what, "gain"))  p.gain_db.store(atof(val));
+    else if (!std::strcmp(what, "drive")) p.drive.store(clamp_finite(atof(val), 0.0f, 10.0f, 0.0f));
+    else if (!std::strcmp(what, "gain"))  p.gain_db.store(clamp_finite(atof(val), -24.0f, 24.0f, 0.0f));
     else if (!std::strcmp(what, "ring")) {
         if (sscanf(val, "%f %f", &a, &b) != 2) return false;
-        p.ring_hz.store(a); p.ring_mix.store(b);
+        p.ring_hz.store(clamp_finite(a, 0.0f, 2000.0f, 0.0f));
+        p.ring_mix.store(clamp_finite(b, 0.0f, 1.0f, 0.0f));
     }
     else if (!std::strcmp(what, "crush")) {
         if (sscanf(val, "%d %d", &ia, &ib) != 2) return false;
-        p.bits.store(ia); p.downsample.store(ib < 1 ? 1 : ib);
+        p.bits.store(ia <= 0 ? 0 : (ia < 2 ? 2 : (ia > 15 ? 15 : ia)));
+        p.downsample.store(ib < 1 ? 1 : (ib > 64 ? 64 : ib));
     }
     else if (!std::strcmp(what, "echo")) {
         if (sscanf(val, "%f %f %f", &a, &b, &c) != 3) return false;
-        p.echo_ms.store(a); p.echo_fb.store(b); p.echo_mix.store(c);
+        p.echo_ms.store(clamp_finite(a, 0.0f, 1000.0f, 0.0f));
+        p.echo_fb.store(clamp_finite(b, 0.0f, 0.95f, 0.0f));
+        p.echo_mix.store(clamp_finite(c, 0.0f, 1.0f, 0.0f));
     }
     else if (!std::strcmp(what, "chorus")) {
         if (sscanf(val, "%f %f %f", &a, &b, &c) != 3) return false;
-        p.chorus_ms.store(a); p.chorus_hz.store(b); p.chorus_mix.store(c);
+        p.chorus_ms.store(clamp_finite(a, 0.0f, 12.0f, 0.0f));
+        p.chorus_hz.store(clamp_finite(b, 0.0f, 8.0f, 0.0f));
+        p.chorus_mix.store(clamp_finite(c, 0.0f, 1.0f, 0.0f));
     }
     else if (!std::strcmp(what, "reverb")) {
         if (sscanf(val, "%f %f %f", &a, &b, &c) != 3) return false;
-        p.reverb_size.store(a); p.reverb_damp.store(b); p.reverb_mix.store(c);
+        p.reverb_size.store(clamp_finite(a, 0.0f, 1.0f, 0.5f));
+        p.reverb_damp.store(clamp_finite(b, 0.0f, 1.0f, 0.5f));
+        p.reverb_mix.store(clamp_finite(c, 0.0f, 1.0f, 0.0f));
     }
     else if (!std::strcmp(what, "tune")) {
         int on = 0, key = 0, sc = 0;
         if (sscanf(val, "%d %f %f %d %d", &on, &a, &b, &key, &sc) != 5) return false;
-        p.tune_on.store(on ? 1 : 0); p.tune_speed_ms.store(a);
-        p.tune_amount.store(b); p.tune_key.store(key); p.tune_scale.store(sc);
+        p.tune_on.store(on ? 1 : 0);
+        p.tune_speed_ms.store(clamp_finite(a, 0.0f, 400.0f, 40.0f));
+        p.tune_amount.store(clamp_finite(b, 0.0f, 1.0f, 1.0f));
+        p.tune_key.store(key < 0 ? 0 : (key > 11 ? 11 : key));
+        p.tune_scale.store(sc < 0 ? 0 : (sc > 2 ? 2 : sc));
     }
     else return false;
     return true;
@@ -350,13 +372,19 @@ inline std::string preset_serialize(const Shared* s)
             if (lbus[b][0]) detail::addf(out, "label.bus.%d %s\n", b, lbus[b]);
     }
 
-    for (int i = 0; i < kVbanStreams; ++i) {
-        const VbanOutCfg& o = s->vban.out[i];
-        detail::addf(out, "vban.out.%d %d %d %d %d %s\n", i, o.enabled, o.source_bus,
-                     o.port, o.rate, o.name);
-        detail::addf(out, "vban.out.%d.host %s\n", i, o.host);
-        const VbanInCfg& n = s->vban.in[i];
-        detail::addf(out, "vban.in.%d %d %d %d %s\n", i, n.enabled, n.port, n.rate, n.name);
+    VbanOutCfg vout[kVbanStreams] = {};
+    VbanInCfg  vin [kVbanStreams] = {};
+    bool vok = false;
+    for (int t = 0; t < 16 && !vok; ++t) vok = vban_read(s->vban, vout, vin);
+    if (vok) {
+        for (int i = 0; i < kVbanStreams; ++i) {
+            const VbanOutCfg& o = vout[i];
+            detail::addf(out, "vban.out.%d %d %d %d %d %s\n", i, o.enabled, o.source_bus,
+                         o.port, o.rate, o.name);
+            detail::addf(out, "vban.out.%d.host %s\n", i, o.host);
+            const VbanInCfg& n = vin[i];
+            detail::addf(out, "vban.in.%d %d %d %d %s\n", i, n.enabled, n.port, n.rate, n.name);
+        }
     }
     return out;
 }
@@ -375,6 +403,17 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
     char hwd[kHwStrips][kNameLen] = {}, outd[kPhysBuses][kNameLen] = {};
     bool touched_routing = false;
 
+    char lstrip[kStrips][kLabelLen] = {}, lbus[kBuses][kLabelLen] = {};
+    VbanOutCfg vout[kVbanStreams] = {};
+    VbanInCfg  vin [kVbanStreams] = {};
+    for (int i = 0; i < kVbanStreams; ++i) {
+        vout[i].source_bus = kPhysBuses;
+        vout[i].port = 6980 + i; vout[i].channels = 2; vout[i].rate = 48000;
+        std::snprintf(vout[i].name, sizeof(vout[i].name), "Stream%d", i + 1);
+        vin[i].port = 6980 + i; vin[i].channels = 2; vin[i].rate = 48000;
+        std::snprintf(vin[i].name, sizeof(vin[i].name), "Stream%d", i + 1);
+    }
+
     bool bus_band_seen[kBuses][kEqBands] = {}, bus_eq_seen[kBuses] = {}, bus_pre_seen[kBuses] = {};
     bool bus_mode_seen[kBuses] = {};
     bool bus_delay_seen[kBuses] = {}, str_delay_seen[kStrips] = {};
@@ -383,13 +422,6 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
     bool str_seen[kStrips] = {};   // every preset writes strip.N.gain for each strip it has
     bool str_send_seen[kStrips] = {}, bus_pf_seen[kBuses] = {}, bus_al_seen[kBuses] = {};
     bool guard_seen = false;
-
-    // VBAN entries and labels are written as they are parsed, so keep those
-    // seqlocks held open for the whole pass; a reader simply retries.
-    s->vban.seq.fetch_add(1, std::memory_order_acq_rel);
-    s->labels.seq.fetch_add(1, std::memory_order_acq_rel);
-    std::memset(s->labels.strip, 0, sizeof(s->labels.strip));
-    std::memset(s->labels.bus,   0, sizeof(s->labels.bus));
 
     size_t pos = text.find('\n');
     pos = pos == std::string::npos ? text.size() : pos + 1;
@@ -412,16 +444,24 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
         const char* key = line;
         const char* val = sp + 1;
 
+        // Parse strictly non-negative decimal integer index so keys like
+        // strip.-1.gain can never write before array start.
+        auto parse_idx = [](const char* p, long& v, char*& endp) {
+            if (!std::isdigit((unsigned char)*p)) return false;
+            errno = 0;
+            v = std::strtol(p, &endp, 10);
+            return errno != ERANGE && endp != p && v >= 0 && v <= INT_MAX;
+        };
+
         // sscanf reports assigned fields, not literal matches, so
         // sscanf("strip.0.mute", "strip.%d.gain", &i) also returns 1. Match
-        // keys exactly instead: fixed prefix, integer, fixed suffix.
+        // keys exactly instead: fixed prefix, non-negative integer, fixed suffix.
         auto keyed = [&](const char* prefix, const char* suffix, int& idx) {
             const size_t plen = std::strlen(prefix);
             if (std::strncmp(key, prefix, plen) != 0) return false;
-            const char* q = key + plen;
-            char* endp = nullptr;
-            const long v = std::strtol(q, &endp, 10);
-            if (endp == q || std::strcmp(endp, suffix) != 0) return false;
+            long v = 0; char* endp = nullptr;
+            if (!parse_idx(key + plen, v, endp)) return false;
+            if (std::strcmp(endp, suffix) != 0) return false;
             idx = (int)v;
             return true;
         };
@@ -431,10 +471,8 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
                               const char*& rest) {
             const size_t plen = std::strlen(prefix);
             if (std::strncmp(key, prefix, plen) != 0) return false;
-            const char* q = key + plen;
-            char* endp = nullptr;
-            const long v = std::strtol(q, &endp, 10);
-            if (endp == q) return false;
+            long v = 0; char* endp = nullptr;
+            if (!parse_idx(key + plen, v, endp)) return false;
             const size_t mlen = std::strlen(mid);
             if (std::strncmp(endp, mid, mlen) != 0) return false;
             idx = (int)v;
@@ -445,16 +483,13 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
                           int& idx, int& jdx) {
             const size_t plen = std::strlen(prefix);
             if (std::strncmp(key, prefix, plen) != 0) return false;
-            const char* q = key + plen;
-            char* endp = nullptr;
-            const long v = std::strtol(q, &endp, 10);
-            if (endp == q) return false;
+            long v = 0; char* endp = nullptr;
+            if (!parse_idx(key + plen, v, endp)) return false;
             const size_t mlen = std::strlen(mid);
             if (std::strncmp(endp, mid, mlen) != 0) return false;
-            const char* r = endp + mlen;
-            char* end2 = nullptr;
-            const long w = std::strtol(r, &end2, 10);
-            if (end2 == r || std::strcmp(end2, suffix) != 0) return false;
+            long w = 0; char* end2 = nullptr;
+            if (!parse_idx(endp + mlen, w, end2)) return false;
+            if (std::strcmp(end2, suffix) != 0) return false;
             idx = (int)v; jdx = (int)w;
             return true;
         };
@@ -462,38 +497,37 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
         int i = 0, k = 0;
         float a = 0, b = 0, c = 0;
         int ia = 0, ib = 0, ic = 0, id = 0;
-        char name[64] = {};
         const char* rest = nullptr;
 
         if      (keyed_rest("strip.", ".fx", i, rest) && i < kStrips) {
             if (detail::read_fx(s->strip[i].fx, rest, val)) str_fx_seen[i] = true;
         }
         else if (keyed("strip.", ".gain", i) && i < kStrips) {
-            s->strip[i].gain_db.store(atof(val));
+            s->strip[i].gain_db.store(clamp_finite(atof(val), -60.0f, 12.0f, 0.0f));
             str_seen[i] = true;
         }
-        else if (keyed("strip.", ".mute", i) && i < kStrips) s->strip[i].mute.store(atoi(val));
-        else if (keyed("strip.", ".solo", i) && i < kStrips) s->strip[i].solo.store(atoi(val));
+        else if (keyed("strip.", ".mute", i) && i < kStrips) s->strip[i].mute.store(atoi(val) ? 1 : 0);
+        else if (keyed("strip.", ".solo", i) && i < kStrips) s->strip[i].solo.store(atoi(val) ? 1 : 0);
         else if (keyed("strip.", ".monosrc", i) && i < kStrips) s->strip[i].mono_source.store(atoi(val) ? 1 : 0);
-        else if (keyed("strip.", ".mono", i) && i < kStrips) s->strip[i].mono.store(atoi(val));
-        else if (keyed("strip.", ".limit", i) && i < kStrips) s->strip[i].limit_db.store(atof(val));
+        else if (keyed("strip.", ".mono", i) && i < kStrips) s->strip[i].mono.store(atoi(val) ? 1 : 0);
+        else if (keyed("strip.", ".limit", i) && i < kStrips) s->strip[i].limit_db.store(clamp_finite(atof(val), -24.0f, 12.0f, 12.0f));
         else if (keyed("strip.", ".delay", i) && i < kStrips) {
             s->strip[i].delay_ms.store(clamp_delay(atof(val)));
             str_delay_seen[i] = true;
         }
-        else if (keyed("strip.", ".gate", i) && i < kStrips) s->strip[i].gate.store(atof(val));
-        else if (keyed("strip.", ".comp", i) && i < kStrips) s->strip[i].comp.store(atof(val));
-        else if (keyed("strip.", ".aud",  i) && i < kStrips) s->strip[i].audibility.store(atof(val));
+        else if (keyed("strip.", ".gate", i) && i < kStrips) s->strip[i].gate.store(clamp_finite(atof(val), 0.0f, 10.0f, 0.0f));
+        else if (keyed("strip.", ".comp", i) && i < kStrips) s->strip[i].comp.store(clamp_finite(atof(val), 0.0f, 10.0f, 0.0f));
+        else if (keyed("strip.", ".aud",  i) && i < kStrips) s->strip[i].audibility.store(clamp_finite(atof(val), 0.0f, 10.0f, 0.0f));
         else if (keyed("strip.", ".eqon", i) && i < kStrips) {
             s->strip[i].eq.on.store(atoi(val) ? 1 : 0);
             str_eq_seen[i] = true;
         }
         else if (keyed("strip.", ".preamp", i) && i < kStrips) {
-            s->strip[i].eq.preamp_db.store(atof(val));
+            s->strip[i].eq.preamp_db.store(clamp_finite(atof(val), -24.0f, 12.0f, 0.0f));
             str_pre_seen[i] = true;
             str_eq_seen[i] = true;
         }
-        else if (keyed2("strip.", ".band.", "", i, k) && i < kStrips) {
+        else if (keyed2("strip.", ".band.", "", i, k) && i < kStrips && k < kEqBands) {
             if (detail::read_band(s->strip[i].eq, k, val)) {
                 str_band_seen[i][k] = true;
                 str_eq_seen[i] = true;
@@ -501,12 +535,15 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
         }
         else if (keyed("strip.", ".eq",   i) && i < kStrips) {
             if (sscanf(val, "%f %f %f", &a, &b, &c) == 3) {
-                s->strip[i].eq_low.store(a); s->strip[i].eq_mid.store(b); s->strip[i].eq_high.store(c);
+                s->strip[i].eq_low.store(clamp_finite(a, -12.0f, 12.0f, 0.0f));
+                s->strip[i].eq_mid.store(clamp_finite(b, -12.0f, 12.0f, 0.0f));
+                s->strip[i].eq_high.store(clamp_finite(c, -12.0f, 12.0f, 0.0f));
             }
         }
         else if (keyed("strip.", ".pan", i) && i < kStrips) {
             if (sscanf(val, "%f %f", &a, &b) == 2) {
-                s->strip[i].pan_x.store(a); s->strip[i].pan_y.store(b);
+                s->strip[i].pan_x.store(clamp_finite(a, -1.0f, 1.0f, 0.0f));
+                s->strip[i].pan_y.store(clamp_finite(b, -1.0f, 1.0f, 0.0f));
             }
         }
         else if (keyed("strip.", ".buses", i) && i < kStrips) {
@@ -531,24 +568,24 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
         else if (keyed("strip.", ".duck", i) && i < kStrips) {
             int on = 0; float depth = 0;
             if (sscanf(val, "%d %f", &on, &depth) == 2) {
-                s->strip[i].duck_key.store(on);
-                s->strip[i].duck_depth_db.store(depth);
+                s->strip[i].duck_key.store(on ? 1 : 0);
+                s->strip[i].duck_depth_db.store(clamp_finite(depth, -60.0f, 0.0f, 0.0f));
             }
         }
-        else if (keyed2("bus.", ".band.", "", i, k) && i < kBuses) {
+        else if (keyed2("bus.", ".band.", "", i, k) && i < kBuses && k < kEqBands) {
             if (detail::read_band(s->bus[i].eq, k, val)) {
                 bus_band_seen[i][k] = true;
                 bus_eq_seen[i] = true;
             }
         }
         else if (keyed("bus.", ".preamp", i) && i < kBuses) {
-            s->bus[i].eq.preamp_db.store(atof(val));
+            s->bus[i].eq.preamp_db.store(clamp_finite(atof(val), -24.0f, 12.0f, 0.0f));
             bus_pre_seen[i] = true;
             bus_eq_seen[i] = true;
         }
-        else if (keyed("bus.", ".gain", i) && i < kBuses) s->bus[i].gain_db.store(atof(val));
-        else if (keyed("bus.", ".mute", i) && i < kBuses) s->bus[i].mute.store(atoi(val));
-        else if (keyed("bus.", ".mono", i) && i < kBuses) s->bus[i].mono.store(atoi(val));
+        else if (keyed("bus.", ".gain", i) && i < kBuses) s->bus[i].gain_db.store(clamp_finite(atof(val), -60.0f, 12.0f, 0.0f));
+        else if (keyed("bus.", ".mute", i) && i < kBuses) s->bus[i].mute.store(atoi(val) ? 1 : 0);
+        else if (keyed("bus.", ".mono", i) && i < kBuses) s->bus[i].mono.store(atoi(val) ? 1 : 0);
         else if (keyed("bus.", ".delay", i) && i < kBuses) {
             s->bus[i].delay_ms.store(clamp_delay(atof(val)));
             bus_delay_seen[i] = true;
@@ -562,9 +599,9 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
             if (sscanf(val, "%d %f %f %f", &on, &t, &up, &dn) == 4) {
                 BusParams& bp = s->bus[i];
                 bp.al_on.store(on ? 1 : 0);
-                bp.al_target.store(clamp_range(t, kAlTargetMin, kAlTargetMax, kAlDefaultTarget));
-                bp.al_max_boost.store(clamp_range(up, 0.0f, kAlRangeMax, kAlDefaultBoost));
-                bp.al_max_cut.store(clamp_range(dn, 0.0f, kAlRangeMax, kAlDefaultCut));
+                bp.al_target.store(clamp_finite(t, kAlTargetMin, kAlTargetMax, kAlDefaultTarget));
+                bp.al_max_boost.store(clamp_finite(up, 0.0f, kAlRangeMax, kAlDefaultBoost));
+                bp.al_max_cut.store(clamp_finite(dn, 0.0f, kAlRangeMax, kAlDefaultCut));
                 bus_al_seen[i] = true;
             }
         }
@@ -586,10 +623,10 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
         else if (!std::strcmp(key, "duck")) {
             int on = 0; float thr = 0, at = 0, rel = 0;
             if (sscanf(val, "%d %f %f %f", &on, &thr, &at, &rel) == 4) {
-                s->duck_enabled.store(on);
-                s->duck_threshold_db.store(thr);
-                s->duck_attack_ms.store(at);
-                s->duck_release_ms.store(rel);
+                s->duck_enabled.store(on ? 1 : 0);
+                s->duck_threshold_db.store(clamp_finite(thr, -80.0f, 0.0f, -34.0f));
+                s->duck_attack_ms.store(clamp_finite(at, 1.0f, 500.0f, 12.0f));
+                s->duck_release_ms.store(clamp_finite(rel, 10.0f, 5000.0f, 320.0f));
             }
         }
         else if (!std::strcmp(key, "stream.guard")) {
@@ -597,41 +634,58 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
             s->stream_guard_mode.store(m >= kGuardModeOff && m <= kGuardModeOn ? m : kGuardModeOn);
             guard_seen = true;
         }
-        else if (!std::strcmp(key, "rec.source_bus")) s->rec.source_bus.store(atoi(val));
-        else if (!std::strcmp(key, "rec.gain"))       s->rec.gain_db.store(atof(val));
-        else if (!std::strcmp(key, "rec.loop"))       s->rec.loop.store(atoi(val));
+        else if (!std::strcmp(key, "rec.source_bus")) {
+            const int b = atoi(val);
+            s->rec.source_bus.store(b >= 0 && b < kBuses ? b : 0);
+        }
+        else if (!std::strcmp(key, "rec.gain")) s->rec.gain_db.store(clamp_finite(atof(val), -60.0f, 12.0f, 0.0f));
+        else if (!std::strcmp(key, "rec.loop")) s->rec.loop.store(atoi(val) ? 1 : 0);
         else if (!std::strcmp(key, "rec.buses")) {
             int v[kBuses] = {};
             const int got = sscanf(val, "%d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4]);
             for (int x = 0; x < got && x < kBuses; ++x) s->rec.bus_on[x].store(v[x] ? 1 : 0);
         }
         else if (keyed("label.strip.", "", i) && i < kStrips) {
-            snprintf(s->labels.strip[i], kLabelLen, "%s", val);
+            snprintf(lstrip[i], kLabelLen, "%s", val);
         }
         else if (keyed("label.bus.", "", i) && i < kBuses) {
-            snprintf(s->labels.bus[i], kLabelLen, "%s", val);
+            snprintf(lbus[i], kLabelLen, "%s", val);
         }
         else if (keyed("vban.out.", ".host", i) && i < kVbanStreams) {
-            snprintf(s->vban.out[i].host, sizeof(s->vban.out[i].host), "%s", val);
+            snprintf(vout[i].host, sizeof(vout[i].host), "%s", val);
         }
         else if (keyed("vban.out.", "", i) && i < kVbanStreams) {
-            if (sscanf(val, "%d %d %d %d %63s", &ia, &ib, &ic, &id, name) >= 4) {
-                VbanOutCfg& o = s->vban.out[i];
-                o.enabled = ia; o.source_bus = ib; o.port = ic; o.rate = id; o.channels = 2;
-                if (name[0]) snprintf(o.name, sizeof(o.name), "%s", name);
+            int off = 0;
+            if (sscanf(val, "%d %d %d %d%n", &ia, &ib, &ic, &id, &off) >= 4) {
+                VbanOutCfg& o = vout[i];
+                o.enabled    = ia ? 1 : 0;
+                o.source_bus = (ib >= 0 && ib < kBuses) ? ib : kPhysBuses;
+                o.port       = (ic >= 1 && ic <= 65535) ? ic : (6980 + i);
+                o.rate       = (id >= 8000 && id <= 192000) ? id : 48000;
+                o.channels   = 2;
+                const char* nm = val + off;
+                while (*nm == ' ') ++nm;
+                if (*nm) snprintf(o.name, sizeof(o.name), "%s", nm);
             }
         }
         else if (keyed("vban.in.", "", i) && i < kVbanStreams) {
-            if (sscanf(val, "%d %d %d %63s", &ia, &ib, &ic, name) >= 3) {
-                VbanInCfg& n = s->vban.in[i];
-                n.enabled = ia; n.port = ib; n.rate = ic; n.channels = 2;
-                if (name[0]) snprintf(n.name, sizeof(n.name), "%s", name);
+            int off = 0;
+            if (sscanf(val, "%d %d %d%n", &ia, &ib, &ic, &off) >= 3) {
+                VbanInCfg& n = vin[i];
+                n.enabled  = ia ? 1 : 0;
+                n.port     = (ib >= 1 && ib <= 65535) ? ib : (6980 + i);
+                n.rate     = (ic >= 8000 && ic <= 192000) ? ic : 48000;
+                n.channels = 2;
+                const char* nm = val + off;
+                while (*nm == ' ') ++nm;
+                if (*nm) snprintf(n.name, sizeof(n.name), "%s", nm);
             }
         }
     }
 
     for (int b = 0; b < kBuses; ++b) {
         if (bus_eq_seen[b]) detail::reset_unseen(s->bus[b].eq, bus_band_seen[b], bus_pre_seen[b]);
+        else                eq_set_defaults(s->bus[b].eq);
         // A preset written before v8 describes no bus mode, so a bus goes back
         // to stereo rather than keeping a surround layout from a previous load
         // and quietly republishing a six-channel node.
@@ -670,6 +724,7 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
         if (!str_fx_seen[i]) fx_set_defaults(s->strip[i].fx);
     }
 
+    ShmWriteLock lk;
     if (touched_routing) {
         routing_write_begin(s->routing);
         std::memcpy(s->routing.hw_in,        hw,   sizeof(hw));
@@ -684,26 +739,35 @@ inline bool preset_deserialize(Shared* s, const std::string& text)
         for (int b = 0; b < kPhysBuses; ++b) ++s->routing.bus_out_gen[b];
         routing_write_end(s->routing);
     }
-    s->vban.seq.fetch_add(1, std::memory_order_release);
-    s->labels.seq.fetch_add(1, std::memory_order_release);
+    seqlock_write_begin(s->labels.seq);
+    std::memcpy(s->labels.strip, lstrip, sizeof(lstrip));
+    std::memcpy(s->labels.bus,   lbus,   sizeof(lbus));
+    seqlock_write_end(s->labels.seq);
+
+    seqlock_write_begin(s->vban.seq);
+    std::memcpy(s->vban.out, vout, sizeof(vout));
+    std::memcpy(s->vban.in,  vin,  sizeof(vin));
+    seqlock_write_end(s->vban.seq);
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// Files. Written through a temporary and renamed into place: a crash or a full
-// disk part-way through must not leave a truncated preset that silently comes
-// up as a half-configured mixer.
+// Files. Written through a unique temporary and renamed into place: a crash or
+// a full disk part-way through must not leave a truncated preset that silently
+// comes up as a half-configured mixer.
 // ---------------------------------------------------------------------------
 inline bool write_file_atomic(const char* path, const std::string& text)
 {
-    const std::string tmp = std::string(path) + ".tmp";
-    FILE* f = fopen(tmp.c_str(), "w");
-    if (!f) return false;
+    std::string tmpl = std::string(path) + ".tmp.XXXXXX";
+    const int fd = mkstemp(tmpl.data());
+    if (fd < 0) return false;
+    FILE* f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmpl.c_str()); return false; }
     const bool wrote = fwrite(text.data(), 1, text.size(), f) == text.size();
     const bool flushed = wrote && fflush(f) == 0 && fsync(fileno(f)) == 0;
     fclose(f);
-    if (!flushed) { unlink(tmp.c_str()); return false; }
-    if (rename(tmp.c_str(), path) != 0) { unlink(tmp.c_str()); return false; }
+    if (!flushed) { unlink(tmpl.c_str()); return false; }
+    if (rename(tmpl.c_str(), path) != 0) { unlink(tmpl.c_str()); return false; }
     return true;
 }
 
@@ -775,6 +839,7 @@ inline std::string strip_serialize(const StripParams& p)
     detail::addf(out, "mono %d\n", p.mono.load());
     detail::addf(out, "monosrc %d\n", p.mono_source.load());
     detail::addf(out, "limit %.3f\n", p.limit_db.load());
+    detail::addf(out, "delay %.3f\n", p.delay_ms.load());
     detail::addf(out, "gate %.3f\n", p.gate.load());
     detail::addf(out, "comp %.3f\n", p.comp.load());
     detail::addf(out, "aud %.3f\n", p.audibility.load());
@@ -798,7 +863,7 @@ inline bool strip_deserialize(StripParams& p, const std::string& text)
     if (sscanf(text.c_str(), "betterbanana-strip %d", &ver) != 1 || ver > kPresetVersion)
         return false;
 
-    bool band_seen[kEqBands] = {}, preamp_seen = false, fx_seen = false;
+    bool band_seen[kEqBands] = {}, preamp_seen = false, eqon_seen = false, delay_seen = false, fx_seen = false;
     size_t pos = text.find('\n');
     pos = pos == std::string::npos ? text.size() : pos + 1;
 
@@ -812,6 +877,8 @@ inline bool strip_deserialize(StripParams& p, const std::string& text)
         line[len] = 0;
         pos = nl + 1;
 
+        size_t l = len;
+        while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
         char* sp = std::strchr(line, ' ');
         if (!sp) continue;
         *sp = 0;
@@ -819,39 +886,53 @@ inline bool strip_deserialize(StripParams& p, const std::string& text)
         const char* val = sp + 1;
         float a = 0, b = 0, c = 0;
 
-        if      (!std::strcmp(key, "gain"))    p.gain_db.store(atof(val));
+        if      (!std::strcmp(key, "gain"))    p.gain_db.store(clamp_finite(atof(val), -60.0f, 12.0f, 0.0f));
         else if (!std::strcmp(key, "mute"))    p.mute.store(atoi(val) ? 1 : 0);
         else if (!std::strcmp(key, "solo"))    p.solo.store(atoi(val) ? 1 : 0);
         else if (!std::strcmp(key, "mono"))    p.mono.store(atoi(val) ? 1 : 0);
         else if (!std::strcmp(key, "monosrc")) p.mono_source.store(atoi(val) ? 1 : 0);
-        else if (!std::strcmp(key, "limit"))   p.limit_db.store(atof(val));
-        else if (!std::strcmp(key, "gate"))    p.gate.store(atof(val));
-        else if (!std::strcmp(key, "comp"))    p.comp.store(atof(val));
-        else if (!std::strcmp(key, "aud"))     p.audibility.store(atof(val));
-        else if (!std::strcmp(key, "eqon"))    p.eq.on.store(atoi(val) ? 1 : 0);
-        else if (!std::strcmp(key, "preamp"))  { p.eq.preamp_db.store(atof(val)); preamp_seen = true; }
+        else if (!std::strcmp(key, "limit"))   p.limit_db.store(clamp_finite(atof(val), -24.0f, 12.0f, 12.0f));
+        else if (!std::strcmp(key, "delay"))   { p.delay_ms.store(clamp_delay(atof(val))); delay_seen = true; }
+        else if (!std::strcmp(key, "gate"))    p.gate.store(clamp_finite(atof(val), 0.0f, 10.0f, 0.0f));
+        else if (!std::strcmp(key, "comp"))    p.comp.store(clamp_finite(atof(val), 0.0f, 10.0f, 0.0f));
+        else if (!std::strcmp(key, "aud"))     p.audibility.store(clamp_finite(atof(val), 0.0f, 10.0f, 0.0f));
+        else if (!std::strcmp(key, "eqon"))    { p.eq.on.store(atoi(val) ? 1 : 0); eqon_seen = true; }
+        else if (!std::strcmp(key, "preamp"))  { p.eq.preamp_db.store(clamp_finite(atof(val), -24.0f, 12.0f, 0.0f)); preamp_seen = true; }
         else if (!std::strcmp(key, "tone")) {
             if (sscanf(val, "%f %f %f", &a, &b, &c) == 3) {
-                p.eq_low.store(a); p.eq_mid.store(b); p.eq_high.store(c);
+                p.eq_low.store(clamp_finite(a, -12.0f, 12.0f, 0.0f));
+                p.eq_mid.store(clamp_finite(b, -12.0f, 12.0f, 0.0f));
+                p.eq_high.store(clamp_finite(c, -12.0f, 12.0f, 0.0f));
             }
         }
         else if (!std::strcmp(key, "pan")) {
-            if (sscanf(val, "%f %f", &a, &b) == 2) { p.pan_x.store(a); p.pan_y.store(b); }
+            if (sscanf(val, "%f %f", &a, &b) == 2) {
+                p.pan_x.store(clamp_finite(a, -1.0f, 1.0f, 0.0f));
+                p.pan_y.store(clamp_finite(b, -1.0f, 1.0f, 0.0f));
+            }
         }
         else if (!std::strcmp(key, "duck")) {
             int on = 0; float depth = 0;
             if (sscanf(val, "%d %f", &on, &depth) == 2) {
-                p.duck_key.store(on); p.duck_depth_db.store(depth);
+                p.duck_key.store(on ? 1 : 0);
+                p.duck_depth_db.store(clamp_finite(depth, -60.0f, 0.0f, 0.0f));
             }
         }
-        else if (!std::strncmp(key, "band.", 5)) {
-            const int k = atoi(key + 5);
-            if (detail::read_band(p.eq, k, val)) band_seen[k] = true;
+        else if (!std::strncmp(key, "band.", 5) && std::isdigit((unsigned char)key[5])) {
+            errno = 0;
+            char* endp = nullptr;
+            const long kv = std::strtol(key + 5, &endp, 10);
+            if (errno != ERANGE && endp && *endp == 0 && kv >= 0 && kv < kEqBands) {
+                const int k = (int)kv;
+                if (detail::read_band(p.eq, k, val)) band_seen[k] = true;
+            }
         }
         else if (!std::strncmp(key, "fx", 2)) {
             if (detail::read_fx(p.fx, key + 2, val)) fx_seen = true;
         }
     }
+    if (!delay_seen) p.delay_ms.store(0.0f);
+    if (!eqon_seen)  p.eq.on.store(0);
     detail::reset_unseen(p.eq, band_seen, preamp_seen);
     if (!fx_seen) fx_set_defaults(p.fx);
     return true;

@@ -459,6 +459,76 @@ int main()
     chk(path_escape("a/b c") == "a%2Fb%20c", "slashes and spaces are escaped");
     chk(path_escape("HiFi__Mic1__source") == "HiFi__Mic1__source", "underscores pass through");
 
+    // --- hardening: negative indices, NaN/Inf, VBAN spaces, CmdQueue --------
+    {
+        setenv("XDG_STATE_HOME", dir, 1);
+        setenv("BB_SHM", "/betterbanana.test_preset.state", 1);
+
+        auto s = std::make_unique<Shared>();
+        set_defaults(s.get());
+        s->bus[0].eq.on.store(1);
+        s->bus[0].eq.gain[0].store(6.0f);
+        s->vban.out[0].enabled = 1;
+        std::snprintf(s->vban.out[0].host, sizeof(s->vban.out[0].host), "192.168.1.99");
+
+        const std::string crafted =
+            "betterbanana-preset 10\n"
+            "strip.-1.device EVIL\n"
+            "strip.-2.gain 999\n"
+            "bus.-1.band.0 10 1000 1\n"
+            "vban.out.-1 1 0 6980 48000 Bad\n"
+            "label.strip.-1 Oops\n"
+            "strip.0.gain nan\n"
+            "strip.0.delay inf\n"
+            "strip.0.gate -inf\n"
+            "strip.0.comp nan\n"
+            "strip.0.aud nan\n"
+            "strip.0.eq nan nan nan\n"
+            "strip.0.pan nan inf\n"
+            "strip.0.band.0 nan nan nan 0 1\n"
+            "strip.0.fxpitch nan\n"
+            "strip.0.fxtune 1 nan nan 99 9\n"
+            "bus.1.gain nan\n"
+            "duck 1 nan nan inf\n"
+            "vban.out.1 1 2 6990 48000 My Studio Stream\n"
+            "vban.out.1.host 10.0.0.5\n"
+            "vban.in.2 1 6992 48000 Guest Mic\n";
+        chk(preset_deserialize(s.get(), crafted), "crafted/NaN preset loads safely without OOB");
+        chk(std::isfinite(s->strip[0].gain_db.load()) && s->strip[0].gain_db.load() == 0.0f,
+            "NaN strip gain resets to 0");
+        chk(s->strip[0].delay_ms.load() == 500.0f, "Inf strip delay clamps to 500");
+        chk(s->strip[0].gate.load() == 0.0f, "-Inf gate clamps to 0");
+        chk(std::isfinite(s->strip[0].eq.freq[0].load()) && std::isfinite(s->strip[0].eq.q[0].load()),
+            "NaN EQ band resets to finite values");
+        chk(std::isfinite(s->strip[0].fx.pitch.load()) && s->strip[0].fx.tune_key.load() == 11,
+            "NaN FX clamps cleanly");
+        chk(std::isfinite(s->bus[1].gain_db.load()) && std::isfinite(s->duck_attack_ms.load()),
+            "NaN bus gain and duck timing clamp cleanly");
+        chk(s->bus[0].eq.on.load() == 0 && s->bus[0].eq.gain[0].load() == 0.0f,
+            "omitted bus EQ resets to default");
+        chk(s->vban.out[0].enabled == 0 && s->vban.out[0].host[0] == 0,
+            "omitted VBAN slot resets instead of leaking");
+
+        VbanOutCfg vout[kVbanStreams] = {};
+        VbanInCfg  vin [kVbanStreams] = {};
+        chk(vban_read(s->vban, vout, vin), "vban_read succeeds after deserialization");
+        chk(std::strcmp(vout[1].name, "My Studio Stream") == 0, "VBAN out name preserves spaces");
+        chk(std::strcmp(vin[2].name, "Guest Mic") == 0, "VBAN in name preserves spaces");
+
+        send_cmd(s.get(), kCmdClearClip);
+        send_cmd(s.get(), kCmdResetMeters);
+        send_cmd(s.get(), kCmdVbanReload);
+        chk(s->cmds.wr.load() == 3, "CmdQueue enqueues back-to-back commands without dropping");
+        chk(s->cmds.slots[0].load() == kCmdClearClip &&
+            s->cmds.slots[1].load() == kCmdResetMeters &&
+            s->cmds.slots[2].load() == kCmdVbanReload,
+            "CmdQueue preserves command order");
+
+        strip_deserialize(s->strip[0], "betterbanana-strip 10\r\ngain -3.5\r\n");
+        near(s->strip[0].gain_db.load(), -3.5, 1e-3, "strip_deserialize handles CRLF cleanly");
+        chk(s->strip[0].eq.on.load() == 0, "strip_deserialize resets eq.on when eqon omitted");
+    }
+
     std::printf("%d/%d checks passed\n", g_total - g_fail, g_total);
     return g_fail ? 1 : 0;
 }

@@ -25,9 +25,18 @@ inline void enable_ftz()
 #endif
 }
 
-inline float db_to_lin(float db) { return db <= -120.0f ? 0.0f : std::pow(10.0f, db * 0.05f); }
-inline float lin_to_db(float x)  { return x <= 1e-9f ? -180.0f : 20.0f * std::log10(x); }
-inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+inline float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : (v > hi ? hi : v); }
+inline float db_to_lin(float db)
+{
+    if (!(db > -120.0f) || std::isnan(db)) return 0.0f;
+    if (db > 60.0f) db = 60.0f;
+    return std::pow(10.0f, db * 0.05f);
+}
+inline float lin_to_db(float x)
+{
+    if (!(x > 1e-9f) || !std::isfinite(x)) return -180.0f;
+    return 20.0f * std::log10(x);
+}
 
 // ---------------------------------------------------------------------------
 // Biquad, transposed direct form II (good numerical behaviour at low freq).
@@ -40,9 +49,14 @@ struct Biquad {
 
     inline float process(float x)
     {
+        if (!std::isfinite(x)) x = 0.0f;
         float y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;
         z2 = b2 * x - a2 * y;
+        if (!std::isfinite(y) || !std::isfinite(z1) || !std::isfinite(z2)) {
+            reset();
+            return 0.0f;
+        }
         return y;
     }
 
@@ -51,6 +65,12 @@ struct Biquad {
     // Normalise an unnormalised biquad (a0 divided out).
     void set_coeffs(float B0, float B1, float B2, float A0, float A1, float A2)
     {
+        if (!std::isfinite(A0) || std::fabs(A0) < 1e-12f ||
+            !std::isfinite(B0) || !std::isfinite(B1) || !std::isfinite(B2) ||
+            !std::isfinite(A1) || !std::isfinite(A2)) {
+            set_bypass();
+            return;
+        }
         const float inv = 1.0f / A0;
         b0 = B0 * inv; b1 = B1 * inv; b2 = B2 * inv;
         a1 = A1 * inv; a2 = A2 * inv;
@@ -59,10 +79,13 @@ struct Biquad {
     // RBJ cookbook designers. gain_db is used by the shelf/peak types only.
     void set_peaking(float sr, float freq, float q, float gain_db)
     {
+        if (!(sr > 0.0f) || !std::isfinite(sr)) { set_bypass(); return; }
+        if (!std::isfinite(gain_db)) gain_db = 0.0f;
+        gain_db = clampf(gain_db, -48.0f, 48.0f);
         if (std::fabs(gain_db) < 1e-4f) { set_bypass(); return; }
         const float A = std::pow(10.0f, gain_db / 40.0f);
         const float w = 2.0f * kPi * clampf(freq, 10.0f, sr * 0.49f) / sr;
-        const float alpha = std::sin(w) / (2.0f * std::max(q, 0.05f));
+        const float alpha = std::sin(w) / (2.0f * clampf(q, 0.05f, 40.0f));
         const float cw = std::cos(w);
         set_coeffs(1 + alpha * A, -2 * cw, 1 - alpha * A,
                    1 + alpha / A, -2 * cw, 1 - alpha / A);
@@ -70,11 +93,14 @@ struct Biquad {
 
     void set_lowshelf(float sr, float freq, float q, float gain_db)
     {
+        if (!(sr > 0.0f) || !std::isfinite(sr)) { set_bypass(); return; }
+        if (!std::isfinite(gain_db)) gain_db = 0.0f;
+        gain_db = clampf(gain_db, -48.0f, 48.0f);
         if (std::fabs(gain_db) < 1e-4f) { set_bypass(); return; }
         const float A = std::pow(10.0f, gain_db / 40.0f);
         const float w = 2.0f * kPi * clampf(freq, 10.0f, sr * 0.49f) / sr;
         const float cw = std::cos(w), sw = std::sin(w);
-        const float alpha = sw / (2.0f * std::max(q, 0.05f));
+        const float alpha = sw / (2.0f * clampf(q, 0.05f, 40.0f));
         const float tsa = 2.0f * std::sqrt(A) * alpha;
         set_coeffs(A * ((A + 1) - (A - 1) * cw + tsa),
                    2 * A * ((A - 1) - (A + 1) * cw),
@@ -86,11 +112,14 @@ struct Biquad {
 
     void set_highshelf(float sr, float freq, float q, float gain_db)
     {
+        if (!(sr > 0.0f) || !std::isfinite(sr)) { set_bypass(); return; }
+        if (!std::isfinite(gain_db)) gain_db = 0.0f;
+        gain_db = clampf(gain_db, -48.0f, 48.0f);
         if (std::fabs(gain_db) < 1e-4f) { set_bypass(); return; }
         const float A = std::pow(10.0f, gain_db / 40.0f);
         const float w = 2.0f * kPi * clampf(freq, 10.0f, sr * 0.49f) / sr;
         const float cw = std::cos(w), sw = std::sin(w);
-        const float alpha = sw / (2.0f * std::max(q, 0.05f));
+        const float alpha = sw / (2.0f * clampf(q, 0.05f, 40.0f));
         const float tsa = 2.0f * std::sqrt(A) * alpha;
         set_coeffs(A * ((A + 1) + (A - 1) * cw + tsa),
                    -2 * A * ((A - 1) + (A + 1) * cw),
@@ -102,18 +131,20 @@ struct Biquad {
 
     void set_highpass(float sr, float freq, float q)
     {
+        if (!(sr > 0.0f) || !std::isfinite(sr)) { set_bypass(); return; }
         const float w = 2.0f * kPi * clampf(freq, 5.0f, sr * 0.49f) / sr;
         const float cw = std::cos(w), sw = std::sin(w);
-        const float alpha = sw / (2.0f * std::max(q, 0.05f));
+        const float alpha = sw / (2.0f * clampf(q, 0.05f, 40.0f));
         set_coeffs((1 + cw) * 0.5f, -(1 + cw), (1 + cw) * 0.5f,
                    1 + alpha, -2 * cw, 1 - alpha);
     }
 
     void set_lowpass(float sr, float freq, float q)
     {
+        if (!(sr > 0.0f) || !std::isfinite(sr)) { set_bypass(); return; }
         const float w = 2.0f * kPi * clampf(freq, 5.0f, sr * 0.49f) / sr;
         const float cw = std::cos(w), sw = std::sin(w);
-        const float alpha = sw / (2.0f * std::max(q, 0.05f));
+        const float alpha = sw / (2.0f * clampf(q, 0.05f, 40.0f));
         set_coeffs((1 - cw) * 0.5f, 1 - cw, (1 - cw) * 0.5f,
                    1 + alpha, -2 * cw, 1 - alpha);
     }
@@ -122,30 +153,34 @@ struct Biquad {
     // profiles occasionally use them, so an import must not silently drop one.
     void set_notch(float sr, float freq, float q)
     {
+        if (!(sr > 0.0f) || !std::isfinite(sr)) { set_bypass(); return; }
         const float w = 2.0f * kPi * clampf(freq, 5.0f, sr * 0.49f) / sr;
         const float cw = std::cos(w), sw = std::sin(w);
-        const float alpha = sw / (2.0f * std::max(q, 0.05f));
+        const float alpha = sw / (2.0f * clampf(q, 0.05f, 40.0f));
         set_coeffs(1, -2 * cw, 1, 1 + alpha, -2 * cw, 1 - alpha);
     }
 
     void set_bandpass(float sr, float freq, float q)
     {
+        if (!(sr > 0.0f) || !std::isfinite(sr)) { set_bypass(); return; }
         const float w = 2.0f * kPi * clampf(freq, 5.0f, sr * 0.49f) / sr;
         const float cw = std::cos(w), sw = std::sin(w);
-        const float alpha = sw / (2.0f * std::max(q, 0.05f));
+        const float alpha = sw / (2.0f * clampf(q, 0.05f, 40.0f));
         set_coeffs(alpha, 0, -alpha, 1 + alpha, -2 * cw, 1 - alpha);
     }
 
     // Magnitude response at `freq`, in dB. Used by the GUI's EQ curve and tests.
     float magnitude_db(float sr, float freq) const
     {
+        if (!(sr > 0.0f) || !std::isfinite(freq)) return 0.0f;
         const double w = 2.0 * M_PI * freq / sr;
         const double cw = std::cos(w), c2w = std::cos(2 * w);
         const double sw = std::sin(w), s2w = std::sin(2 * w);
         const double nr = b0 + b1 * cw + b2 * c2w, ni = -(b1 * sw + b2 * s2w);
         const double dr = 1.0 + a1 * cw + a2 * c2w, di = -(a1 * sw + a2 * s2w);
         const double n2 = nr * nr + ni * ni, d2 = dr * dr + di * di;
-        if (d2 < 1e-30) return 0.0f;
+        if (d2 < 1e-30 || !std::isfinite(d2) || !std::isfinite(n2)) return 0.0f;
+        if (n2 < 1e-18) return -180.0f;
         return static_cast<float>(10.0 * std::log10(n2 / d2));
     }
 };
@@ -175,10 +210,12 @@ struct SmoothGain {
 
     void configure(float sr, float ms)
     {
-        coeff = std::exp(-1.0f / (std::max(ms, 0.01f) * 0.001f * sr));
+        const float s = (sr > 0.0f && std::isfinite(sr)) ? sr : 48000.0f;
+        const float m = clampf(ms, 0.01f, 5000.0f);
+        coeff = std::exp(-1.0f / (m * 0.001f * s));
     }
-    void set_target(float t) { target = t; }
-    void snap(float t) { current = target = t; }
+    void set_target(float t) { target = std::isfinite(t) ? t : 0.0f; }
+    void snap(float t) { current = target = (std::isfinite(t) ? t : 0.0f); }
     inline float next()
     {
         current = target + (current - target) * coeff;
@@ -260,17 +297,19 @@ struct Gate {
     // knob: 0 = off .. 10 = maximally aggressive
     void set_knob(float knob)
     {
+        knob = clampf(knob, 0.0f, 10.0f);
         enabled = knob > 0.01f;
         // Switching off must also clear the running state: process() returns
         // early when disabled, so a stale `gain` would keep being reported as
         // gain reduction long after the gate stopped doing anything.
         if (!enabled) { gain = 1.0f; env = 0.0f; hold_counter = 0; }
-        threshold = db_to_lin(-60.0f + clampf(knob, 0.0f, 10.0f) * 4.0f);
+        threshold = db_to_lin(-60.0f + knob * 4.0f);
     }
 
     inline float process(float x)
     {
         if (!enabled) return x;
+        if (!std::isfinite(x)) return 0.0f;
         const float a = std::fabs(x);
         env = (a > env) ? a : (a + (env - a) * env_c);
 
@@ -318,6 +357,7 @@ struct Compressor {
     inline float process(float x)
     {
         if (!enabled) return x;
+        if (!std::isfinite(x)) return 0.0f;
         const float a = std::fabs(x);
         const float in_db = a <= 1e-9f ? -180.0f : 20.0f * std::log10(a);
 

@@ -8,6 +8,7 @@
 #include "../engine/pitchtrack.h"
 #include "../engine/voicefx.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QElapsedTimer>
@@ -19,7 +20,9 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLinearGradient>
+#include <QMetaObject>
 #include <QPainter>
+#include <QPointer>
 #include <QProcess>
 #include <QPushButton>
 #include <QStandardPaths>
@@ -30,6 +33,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 using namespace bb;
 
@@ -105,9 +109,17 @@ static void gateStep(QGroupBox* box, bool live)
 
 static QString scratchDir()
 {
-    QString d = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
-              + "/betterbanana-calib";
+    QString base = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    QString d;
+    if (!base.isEmpty()) {
+        d = base + "/betterbanana-calib";
+    } else {
+        QString state = qEnvironmentVariable("XDG_STATE_HOME");
+        if (state.isEmpty()) state = QDir::homePath() + "/.local/state";
+        d = state + "/betterbanana/calib";
+    }
     QDir().mkpath(d);
+    QFile::setPermissions(d, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
     return d;
 }
 
@@ -165,15 +177,22 @@ public:
         constexpr double kRelease = 26.0, kHoldFall = 24.0, kHoldMs = 1400.0;
 
         const float db = linear <= 1e-7f ? kMinDb : 20.0f * std::log10(linear);
-        if (db >= m_slow) { if (db > m_slow + 0.1f) dirty = true; m_slow = db; }
-        else {
-            m_slow = qMax(qMax(db, kMinDb), m_slow - float(kRelease * dt));
-            dirty = true;
+        if (db >= m_slow) {
+            if (db > m_slow + 0.05f) dirty = true;
+            m_slow = db;
+        } else {
+            const float next = qMax(qMax(db, kMinDb), m_slow - float(kRelease * dt));
+            if (next < m_slow - 0.01f) dirty = true;
+            m_slow = next;
         }
-        if (db >= m_hold) { m_hold = db; m_holdAt = now; dirty = true; }
-        else if (now - m_holdAt > qint64(kHoldMs)) {
-            m_hold = qMax(kMinDb, m_hold - float(kHoldFall * dt));
-            dirty = true;
+        if (db > kMinDb && db >= m_hold - 0.05f) {
+            if (db > m_hold + 0.05f) dirty = true;
+            if (db > m_hold) m_hold = db;
+            m_holdAt = now;
+        } else if (m_hold > kMinDb && now - m_holdAt > qint64(kHoldMs)) {
+            const float next = qMax(kMinDb, m_hold - float(kHoldFall * dt));
+            if (next < m_hold - 0.01f) dirty = true;
+            m_hold = next;
         }
         if (dirty) update();
     }
@@ -292,7 +311,8 @@ static bool write_wav(const QString& path, const QVector<float>& x, int rate)
 
 VoiceCalibDialog::VoiceCalibDialog(Shared* shm, int strip, const QString& device,
                                    const QString& title, QWidget* parent)
-    : QDialog(parent), m_shm(shm), m_strip(strip), m_device(device), m_title(title)
+    : QDialog(parent), m_shm(shm), m_strip(strip), m_device(device), m_title(title),
+      m_alive(std::make_shared<std::atomic<bool>>(true))
 {
     setWindowTitle(title + " - calibrate the voice changer");
     auto* root = new QVBoxLayout(this);
@@ -457,9 +477,22 @@ VoiceCalibDialog::VoiceCalibDialog(Shared* shm, int strip, const QString& device
 
 VoiceCalibDialog::~VoiceCalibDialog()
 {
-    if (m_rec && m_rec->state() != QProcess::NotRunning) {
-        m_rec->terminate();
-        m_rec->waitForFinished(1500);
+    if (m_alive) m_alive->store(false);
+    ++m_jobGen;
+    if (m_tick) m_tick->stop();
+    if (m_rec) {
+        m_rec->disconnect(this);
+        if (m_rec->state() != QProcess::NotRunning) {
+            m_rec->terminate();
+            if (!m_rec->waitForFinished(1000)) m_rec->kill();
+        }
+    }
+    if (m_playProc) {
+        m_playProc->disconnect(this);
+        if (m_playProc->state() != QProcess::NotRunning) {
+            m_playProc->terminate();
+            if (!m_playProc->waitForFinished(500)) m_playProc->kill();
+        }
     }
     // The recording is the user's voice; it does not outlive the dialog.
     QFile::remove(scratchDir() + "/take.raw");
@@ -526,39 +559,63 @@ void VoiceCalibDialog::pollLevel()
 
 void VoiceCalibDialog::startRecording()
 {
+    ++m_jobGen;
+    if (m_tick) m_tick->stop();
+    if (m_rec) {
+        m_rec->disconnect(this);
+        if (m_rec->state() != QProcess::NotRunning) {
+            m_rec->terminate();
+            if (!m_rec->waitForFinished(1000)) m_rec->kill();
+        }
+        m_rec->deleteLater();
+        m_rec = nullptr;
+    }
+
     const QString path = scratchDir() + "/take.raw";
     QFile::remove(path);
 
     // Raw float, not a WAV: there is no header to finalise, so stopping the
     // capture partway through still leaves a file that reads cleanly.
     m_rec = new QProcess(this);
+    connect(m_rec, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        if (m_tick) m_tick->stop();
+        if (m_rec) { m_rec->deleteLater(); m_rec = nullptr; }
+        restage("pw-record failed.", false);
+        say("pw-record failed.", true);
+    });
     m_rec->start("pw-record", {
         "--target=" + m_device, "--rate=48000", "--channels=1",
         "--format=f32", "--container", "raw", path });
     if (!m_rec->waitForStarted(3000)) {
-        restage("Could not start pw-record.", false);
+        m_rec->disconnect(this);
         m_rec->deleteLater();
         m_rec = nullptr;
+        restage("Could not start pw-record.", false);
+        say("Could not start pw-record.", true);
         return;
     }
 
     m_left = kSeconds;
     restage(QString("Recording... %1").arg(m_left), true);
-    m_tick = new QTimer(this);
-    connect(m_tick, &QTimer::timeout, this, [this] {
-        if (--m_left > 0) { say(QString("Recording... %1").arg(m_left), false); return; }
-        m_tick->stop();
-        finishRecording();
-    });
+    if (!m_tick) {
+        m_tick = new QTimer(this);
+        connect(m_tick, &QTimer::timeout, this, [this] {
+            if (--m_left > 0) { say(QString("Recording... %1").arg(m_left), false); return; }
+            m_tick->stop();
+            finishRecording();
+        });
+    }
     m_tick->start(1000);
 }
 
 void VoiceCalibDialog::finishRecording()
 {
     if (!m_rec) return;
-    m_rec->terminate();
-    m_rec->waitForFinished(2000);
-    if (m_rec->state() != QProcess::NotRunning) m_rec->kill();
+    m_rec->disconnect(this);
+    if (m_rec->state() != QProcess::NotRunning) {
+        m_rec->terminate();
+        if (!m_rec->waitForFinished(2000)) m_rec->kill();
+    }
     m_rec->deleteLater();
     m_rec = nullptr;
 
@@ -580,31 +637,42 @@ void VoiceCalibDialog::analyse()
         restage("That was too short to measure.", false);
         return;
     }
-    float peak = 0.0f;
-    for (float v : m_raw) peak = std::max(peak, std::fabs(v));
+    const uint64_t gen = ++m_jobGen;
+    restage("Measuring pitch...", true);
 
-    const PitchEstimate e = estimate_pitch(m_raw.constData(), m_raw.size(), float(kRate));
-    if (!e.ok()) {
-        m_measured = 0.0f;
-        m_result->setText(peak < 0.01f
-            ? "Almost nothing came through - check the strip's input device and gain, "
-              "then try again."
-            : "Could not find a steady pitch in that. Try again, speaking "
-              "continuously rather than in short bursts.");
-        restage("Measured nothing usable.", false);
-        return;
-    }
+    QVector<float> raw = m_raw;
+    QPointer<VoiceCalibDialog> self(this);
+    std::shared_ptr<std::atomic<bool>> alive = m_alive;
 
-    m_measured = e.median_hz;
-    m_result->setText(QString(
-        "Your voice sits at <b>%1 Hz</b>  (%2-%3 Hz across %4 voiced frames of %5). "
-        "Peak level %6 dBFS.")
-        .arg(e.median_hz, 0, 'f', 0)
-        .arg(e.low_hz, 0, 'f', 0).arg(e.high_hz, 0, 'f', 0)
-        .arg(e.voiced).arg(e.frames)
-        .arg(20.0 * std::log10(std::max(peak, 1e-5f)), 0, 'f', 1));
-    retarget();
-    restage("Measured. Now listen and adjust.", false);
+    std::thread([raw = std::move(raw), gen, self, alive]() {
+        float peak = 0.0f;
+        for (float v : raw) peak = std::max(peak, std::fabs(v));
+        const PitchEstimate e = estimate_pitch(raw.constData(), raw.size(), float(kRate));
+        if (!alive->load() || !QCoreApplication::instance()) return;
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [self, gen, e, peak]() {
+            if (!self || gen != self->m_jobGen) return;
+            if (!e.ok()) {
+                self->m_measured = 0.0f;
+                self->m_result->setText(peak < 0.01f
+                    ? "Almost nothing came through - check the strip's input device and gain, "
+                      "then try again."
+                    : "Could not find a steady pitch in that. Try again, speaking "
+                      "continuously rather than in short bursts.");
+                self->restage("Measured nothing usable.", false);
+                return;
+            }
+            self->m_measured = e.median_hz;
+            self->m_result->setText(QString(
+                "Your voice sits at <b>%1 Hz</b>  (%2-%3 Hz across %4 voiced frames of %5). "
+                "Peak level %6 dBFS.")
+                .arg(e.median_hz, 0, 'f', 0)
+                .arg(e.low_hz, 0, 'f', 0).arg(e.high_hz, 0, 'f', 0)
+                .arg(e.voiced).arg(e.frames)
+                .arg(20.0 * std::log10(std::max(peak, 1e-5f)), 0, 'f', 1));
+            self->retarget();
+            self->restage("Measured. Now listen and adjust.", false);
+        }, Qt::QueuedConnection);
+    }).detach();
 }
 
 void VoiceCalibDialog::retarget()
@@ -635,29 +703,18 @@ QString VoiceCalibDialog::playbackSink() const
     return QString();
 }
 
-QVector<float> VoiceCalibDialog::processed() const
-{
-    VoiceFx p;
-    fx_set_defaults(p);
-    p.on.store(1);
-    p.pitch.store(float(m_pitch->value()));
-    p.formant_on.store(1);
-    p.formant.store(float(m_formant->value()));
-
-    // Heap: the chain carries the echo and formant buffers, far too much for
-    // the stack.
-    auto chain = std::make_unique<VoiceFxChain>();
-    chain->configure(float(kRate));
-    chain->update(p, float(kRate));
-
-    QVector<float> out;
-    out.reserve(m_raw.size());
-    for (float v : m_raw) out.push_back(chain->process(0, v));
-    return out;
-}
-
 bool VoiceCalibDialog::play(const QVector<float>& samples)
 {
+    if (m_playProc) {
+        m_playProc->disconnect(this);
+        if (m_playProc->state() != QProcess::NotRunning) {
+            m_playProc->terminate();
+            if (!m_playProc->waitForFinished(400)) m_playProc->kill();
+        }
+        m_playProc->deleteLater();
+        m_playProc = nullptr;
+    }
+
     const QString path = scratchDir() + "/preview.wav";
     if (!write_wav(path, samples, kRate)) {
         say("Could not write the preview file.", true);
@@ -667,16 +724,62 @@ bool VoiceCalibDialog::play(const QVector<float>& samples)
     const QString sink = playbackSink();
     if (!sink.isEmpty()) args << ("--target=" + sink);
     args << path;
-    if (!QProcess::startDetached("pw-play", args)) {
+
+    QProcess* proc = new QProcess(this);
+    m_playProc = proc;
+    connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [this, proc](int, QProcess::ExitStatus) {
+        if (m_playProc == proc) m_playProc = nullptr;
+        proc->deleteLater();
+    });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+        if (m_playProc == proc) m_playProc = nullptr;
+        proc->deleteLater();
         say("Could not start pw-play.", true);
-        return false;
-    }
+    });
+    proc->start("pw-play", args);
     say(sink.isEmpty() ? "Playing to the default output." : "Playing to " + sink, false);
     return true;
 }
 
 void VoiceCalibDialog::playOriginal() { play(m_raw); }
-void VoiceCalibDialog::playResult()   { play(processed()); }
+
+void VoiceCalibDialog::playResult()
+{
+    if (m_raw.isEmpty()) return;
+    const uint64_t gen = ++m_jobGen;
+    const float pitch = float(m_pitch->value());
+    const float formant = float(m_formant->value());
+    restage("Rendering preview...", true);
+
+    QVector<float> raw = m_raw;
+    QPointer<VoiceCalibDialog> self(this);
+    std::shared_ptr<std::atomic<bool>> alive = m_alive;
+
+    std::thread([raw = std::move(raw), pitch, formant, gen, self, alive]() {
+        VoiceFx p;
+        fx_set_defaults(p);
+        p.on.store(1);
+        p.pitch.store(pitch);
+        p.formant_on.store(1);
+        p.formant.store(formant);
+
+        auto chain = std::make_unique<VoiceFxChain>();
+        chain->configure(float(kRate));
+        chain->update(p, float(kRate));
+
+        QVector<float> out;
+        out.reserve(raw.size());
+        for (float v : raw) out.push_back(chain->process(0, v));
+
+        if (!alive->load() || !QCoreApplication::instance()) return;
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [self, gen, out = std::move(out)]() {
+            if (!self || gen != self->m_jobGen) return;
+            self->restage("Preview ready.", false);
+            self->play(out);
+        }, Qt::QueuedConnection);
+    }).detach();
+}
 
 void VoiceCalibDialog::applyToStrip()
 {

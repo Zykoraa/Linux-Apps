@@ -1,0 +1,649 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/betterbanana"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/betterbanana"
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    RUN_DIR="$XDG_RUNTIME_DIR"
+else
+    RUN_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/betterbanana/run"
+    mkdir -p "$RUN_DIR"
+    chmod 700 "$RUN_DIR"
+fi
+
+PROJECT="$CFG_DIR/vocal-chain.carxp"
+ENVFILE="$RUN_DIR/betterbanana-vocal.env"
+GUI_PIDFILE="$RUN_DIR/betterbanana-vocal-gui.pid"
+HEADLESS_PIDFILE="$RUN_DIR/betterbanana-vocal-headless.pid"
+LOGFILE="$RUN_DIR/betterbanana-vocal.log"
+SOCKFILE="$RUN_DIR/betterbanana-vocal.sock"
+UNIT="betterbanana-vocal.service"
+CLIENT_PREFIX="VocalChain"
+
+ARG_MIC=""
+ARG_CABLE=""
+POS_ARGS=()
+
+find_daemon() {
+    local candidates=(
+        "$SCRIPT_DIR/bb-vocal-daemon"
+        "$HOME/.local/bin/bb-vocal-daemon"
+        "/usr/local/bin/bb-vocal-daemon"
+        "/usr/bin/bb-vocal-daemon"
+    )
+    for c in "${candidates[@]}"; do
+        if [[ -x "$c" ]]; then
+            echo "$c"
+            return 0
+        fi
+    done
+    command -v bb-vocal-daemon 2>/dev/null || return 1
+}
+
+find_template() {
+    local candidates=(
+        "$DATA_DIR/vocal-chain.carxp"
+        "/usr/local/share/betterbanana/vocal-chain.carxp"
+        "/usr/share/betterbanana/vocal-chain.carxp"
+        "$SCRIPT_DIR/../packaging/vocal-chain.carxp"
+    )
+    for c in "${candidates[@]}"; do
+        if [[ -f "$c" ]]; then
+            echo "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ensure_project() {
+    if [[ -f "$PROJECT" ]]; then
+        return 0
+    fi
+    local tpl
+    if ! tpl="$(find_template)"; then
+        echo "bb-vocal-chain: bundled vocal-chain.carxp template not found" >&2
+        return 1
+    fi
+    mkdir -p "$CFG_DIR"
+    cp "$tpl" "$PROJECT"
+}
+
+unit_exists() {
+    command -v systemctl >/dev/null 2>&1 && systemctl --user cat "$UNIT" >/dev/null 2>&1
+}
+
+unit_active() {
+    command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl --user is-active "$UNIT" 2>/dev/null || true)" == "active" ]]
+}
+
+read_pidfile() {
+    local f="$1"
+    if [[ -f "$f" ]]; then
+        local p
+        p="$(cat "$f" 2>/dev/null || true)"
+        if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
+            echo "$p"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+find_carla_pid() {
+    local p=""
+    local uid
+    uid="$(id -u)"
+    p="$(read_pidfile "$GUI_PIDFILE" || true)"
+    if [[ -n "$p" ]]; then echo "$p"; return 0; fi
+    p="$(read_pidfile "$HEADLESS_PIDFILE" || true)"
+    if [[ -n "$p" ]]; then echo "$p"; return 0; fi
+    p="$(pgrep -u "$uid" -f "carla-patchbay --cnprefix VocalChain" | head -n 1 || true)"
+    if [[ -n "$p" ]]; then echo "$p"; return 0; fi
+    pgrep -u "$uid" -f "bb-vocal-daemon$" | head -n 1 || true
+}
+
+load_env() {
+    BB_VOCAL_MIC=""
+    BB_VOCAL_CABLE="bb_cable2"
+    if [[ -f "$ENVFILE" ]]; then
+        local line key val
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            [[ "$line" == *=* ]] || continue
+            key="${line%%=*}"
+            val="${line#*=}"
+            # Strip simple matching single quotes if written by legacy save_env
+            if [[ "$val" == \'*\' && ${#val} -ge 2 ]]; then
+                val="${val:1:${#val}-2}"
+            fi
+            [[ "$val" != *$'\n'* ]] || continue
+            case "$key" in
+                BB_VOCAL_MIC)   BB_VOCAL_MIC="$val" ;;
+                BB_VOCAL_CABLE) [[ -n "$val" ]] && BB_VOCAL_CABLE="$val" ;;
+            esac
+        done < "$ENVFILE"
+    fi
+    if [[ -n "$ARG_MIC" && "$ARG_MIC" != cable:* ]]; then
+        BB_VOCAL_MIC="$ARG_MIC"
+    fi
+    if [[ -n "$ARG_CABLE" ]]; then
+        BB_VOCAL_CABLE="$ARG_CABLE"
+    fi
+    : "${BB_VOCAL_CABLE:=bb_cable2}"
+}
+
+save_env() {
+    mkdir -p "$RUN_DIR"
+    umask 077
+    {
+        printf 'BB_VOCAL_MIC=%s\n' "${BB_VOCAL_MIC:-}"
+        printf 'BB_VOCAL_CABLE=%s\n' "${BB_VOCAL_CABLE:-bb_cable2}"
+    } > "$ENVFILE"
+}
+
+resolve_mic_ports() {
+    local node="${BB_VOCAL_MIC:-}"
+    if [[ -z "$node" || "$node" == cable:* ]]; then
+        if [[ -f "$CFG_DIR/lastgood.bbp" ]]; then
+            local d
+            d="$(awk '/^strip\.0\.device / { sub(/^strip\.0\.device /, ""); print; exit }' "$CFG_DIR/lastgood.bbp" || true)"
+            if [[ -n "$d" && "$d" != cable:* ]]; then
+                node="$d"
+            fi
+        fi
+    fi
+
+    local out_ports
+    out_ports="$(pw-link -o 2>/dev/null || true)"
+
+    if [[ -n "$node" && "$node" != cable:* ]]; then
+        if [[ "$node" == *:* ]]; then
+            if grep -Fxq "$node" <<<"$out_ports"; then
+                echo "$node"
+                return 0
+            fi
+        else
+            local cap_ports
+            cap_ports="$(grep -F "${node}:capture_" <<<"$out_ports" || true)"
+            if [[ -z "$cap_ports" ]]; then
+                cap_ports="$(grep -F "${node}:" <<<"$out_ports" | grep -v ':monitor_' || true)"
+            fi
+            if [[ -n "$cap_ports" ]]; then
+                printf '%s\n' "$cap_ports"
+                return 0
+            fi
+        fi
+    fi
+
+    local first_node
+    first_node="$(grep -E '^alsa_input\..*:capture_' <<<"$out_ports" | head -n 1 | cut -d: -f1 || true)"
+    if [[ -n "$first_node" ]]; then
+        grep -F "${first_node}:capture_" <<<"$out_ports"
+        return 0
+    fi
+    return 1
+}
+
+discover_carla_ports() {
+    CARLA_IN1="$(pw-link -i 2>/dev/null | grep -E "^(${CLIENT_PREFIX}|Carla)[^:]*:(audio-in1|input_1|in_1|Audio Input:Left)$" | head -n 1 || true)"
+    CARLA_OUT1="$(pw-link -o 2>/dev/null | grep -E "^(${CLIENT_PREFIX}|Carla)[^:]*:(audio-out1|output_1|out_1|Audio Output:Left)$" | head -n 1 || true)"
+    CARLA_OUT2="$(pw-link -o 2>/dev/null | grep -E "^(${CLIENT_PREFIX}|Carla)[^:]*:(audio-out2|output_2|out_2|Audio Output:Right)$" | head -n 1 || true)"
+
+    if [[ -z "$CARLA_IN1" ]]; then
+        CARLA_IN1="$(pw-link -i 2>/dev/null | grep -E "^(${CLIENT_PREFIX}|Carla)[^:]*:" | grep -vi midi | head -n 1 || true)"
+    fi
+    if [[ -z "$CARLA_OUT1" || -z "$CARLA_OUT2" ]]; then
+        mapfile -t _outs < <(pw-link -o 2>/dev/null | grep -E "^(${CLIENT_PREFIX}|Carla)[^:]*:" | grep -vi midi || true)
+        CARLA_OUT1="${_outs[0]:-}"
+        CARLA_OUT2="${_outs[1]:-}"
+    fi
+}
+
+cleanup_carla_links() {
+    local allowed_in="${1:-}"
+    local allowed_out1="${2:-}"
+    local allowed_out2="${3:-}"
+    local cable_l="${4:-}"
+    local cable_r="${5:-}"
+    shift 5 || true
+    python3 - "$allowed_in" "$allowed_out1" "$allowed_out2" "$cable_l" "$cable_r" "$@" <<'PYEOF'
+import re, subprocess, sys
+
+a_in, a_o1, a_o2, cab_l, cab_r = sys.argv[1:6]
+mics = [m for m in sys.argv[6:] if m]
+allowed = set()
+if a_in:
+    for m in mics:
+        allowed.add((m, a_in))
+if a_o1 and cab_l:
+    allowed.add((a_o1, cab_l))
+if a_o2 and cab_r:
+    allowed.add((a_o2, cab_r))
+
+CLIENT_RE = re.compile(r"^VocalChain[^:]*:")
+out = subprocess.check_output(["pw-link", "-l"], text=True, stderr=subprocess.DEVNULL)
+
+cur_port = None
+to_drop = []
+for raw in out.splitlines():
+    if not raw.strip():
+        continue
+    if not raw.startswith((" ", "\t")):
+        cur_port = raw.strip()
+    elif cur_port:
+        s = raw.strip()
+        if s.startswith("|-> "):
+            pair = (cur_port, s[4:].strip())
+        elif s.startswith("|<- "):
+            pair = (s[4:].strip(), cur_port)
+        else:
+            continue
+        if (CLIENT_RE.match(pair[0]) or CLIENT_RE.match(pair[1])) and pair not in allowed:
+            to_drop.append(pair)
+
+for src, dst in dict.fromkeys(to_drop):
+    subprocess.run(["pw-link", "-d", src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+PYEOF
+}
+
+link_ports() {
+    mkdir -p "$RUN_DIR"
+    (
+        flock -x 9
+        local deadline=$((SECONDS + 10))
+        local cable_l="${BB_VOCAL_CABLE}:playback_FL"
+        local cable_r="${BB_VOCAL_CABLE}:playback_FR"
+        local in_ports=""
+        CARLA_IN1=""
+        CARLA_OUT1=""
+        CARLA_OUT2=""
+        while (( SECONDS < deadline )); do
+            discover_carla_ports
+            in_ports="$(pw-link -i 2>/dev/null || true)"
+            if [[ -n "$CARLA_IN1" && -n "$CARLA_OUT1" && -n "$CARLA_OUT2" ]] \
+               && grep -Fxq "$cable_l" <<<"$in_ports" && grep -Fxq "$cable_r" <<<"$in_ports"; then
+                break
+            fi
+            sleep 0.25
+        done
+
+        if [[ -z "$CARLA_IN1" || -z "$CARLA_OUT1" || -z "$CARLA_OUT2" ]]; then
+            echo "bb-vocal-chain: timed out waiting for Carla PipeWire ports" >&2
+            return 1
+        fi
+        if ! grep -Fxq "$cable_l" <<<"$in_ports" || ! grep -Fxq "$cable_r" <<<"$in_ports"; then
+            echo "bb-vocal-chain: target cable ports not found ($cable_l / $cable_r)" >&2
+            return 1
+        fi
+
+        local -a mic_ports=()
+        mapfile -t mic_ports < <(resolve_mic_ports || true)
+        if (( ${#mic_ports[@]} == 0 )); then
+            echo "bb-vocal-chain: no hardware microphone PipeWire port found" >&2
+            return 1
+        fi
+
+        sleep 0.25
+        cleanup_carla_links "" "" "" "" ""
+
+        for mp in "${mic_ports[@]}"; do
+            pw-link "$mp" "$CARLA_IN1" 2>/dev/null || true
+        done
+        pw-link "$CARLA_OUT1" "$cable_l" 2>/dev/null || true
+        pw-link "$CARLA_OUT2" "$cable_r" 2>/dev/null || true
+
+        sleep 0.3
+        cleanup_carla_links "$CARLA_IN1" "$CARLA_OUT1" "$CARLA_OUT2" "$cable_l" "$cable_r" "${mic_ports[@]}"
+
+        echo "Linked:"
+        for mp in "${mic_ports[@]}"; do
+            echo "  $mp -> $CARLA_IN1"
+        done
+        echo "  $CARLA_OUT1 -> $cable_l"
+        echo "  $CARLA_OUT2 -> $cable_r"
+    ) 9>"$RUN_DIR/betterbanana-vocal-link.lock"
+}
+
+kill_pid_wait() {
+    local p="$1"
+    [[ -n "$p" ]] || return 0
+    if kill -0 "$p" 2>/dev/null; then
+        kill "$p" 2>/dev/null || true
+        for _ in {1..30}; do
+            kill -0 "$p" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$p" 2>/dev/null; then
+            kill -9 "$p" 2>/dev/null || true
+        fi
+    fi
+}
+
+stop_non_service() {
+    local p uid
+    uid="$(id -u)"
+    p="$(read_pidfile "$GUI_PIDFILE" || true)"
+    kill_pid_wait "$p"
+    rm -f "$GUI_PIDFILE"
+
+    p="$(read_pidfile "$HEADLESS_PIDFILE" || true)"
+    kill_pid_wait "$p"
+    rm -f "$HEADLESS_PIDFILE"
+
+    mapfile -t stray < <(pgrep -u "$uid" -f "carla-patchbay --cnprefix VocalChain" || true)
+    for sp in "${stray[@]:-}"; do
+        if [[ -n "$sp" ]]; then
+            kill_pid_wait "$sp"
+        fi
+    done
+
+    mapfile -t dstray < <(pgrep -u "$uid" -f "bb-vocal-daemon$" || true)
+    for sp in "${dstray[@]:-}"; do
+        if [[ -n "$sp" ]]; then
+            kill_pid_wait "$sp"
+        fi
+    done
+}
+
+sock_request() {
+    local payload="$1"
+    [[ -S "$SOCKFILE" ]] || return 2
+    python3 - "$SOCKFILE" "$payload" <<'PYEOF'
+import json, socket, sys
+sp, payload = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+try:
+    s.connect(sp)
+except OSError:
+    sys.exit(2)
+try:
+    s.sendall((payload + "\n").encode("utf-8"))
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+finally:
+    s.close()
+txt = buf.decode("utf-8", "replace").strip()
+if not txt:
+    sys.exit(2)
+resp = json.loads(txt)
+print(txt)
+sys.exit(0 if resp.get("ok") else 1)
+PYEOF
+}
+
+cmd_stop() {
+    if unit_active; then
+        systemctl --user stop "$UNIT" || true
+    fi
+    stop_non_service
+    echo "Stopped vocal chain."
+}
+
+cmd_run_headless() {
+    load_env
+    local daemon
+    if ! daemon="$(find_daemon)"; then
+        echo "bb-vocal-chain: bb-vocal-daemon not found" >&2
+        return 1
+    fi
+
+    : > "$LOGFILE"
+    PIPEWIRE_LATENCY="256/48000" "$daemon" >>"$LOGFILE" 2>&1 < /dev/null &
+    local child=$!
+
+    (link_ports >/dev/null 2>&1 || true) &
+    local link_pid=$!
+
+    trap 'kill_pid_wait "$link_pid"; kill_pid_wait "$child"; exit 0' TERM INT
+    wait "$child"
+}
+
+cmd_start() {
+    load_env
+    save_env
+    local daemon
+    if ! daemon="$(find_daemon)"; then
+        echo "bb-vocal-chain: bb-vocal-daemon not found" >&2
+        return 1
+    fi
+
+    stop_non_service
+
+    if unit_exists; then
+        systemctl --user restart "$UNIT"
+    else
+        : > "$LOGFILE"
+        PIPEWIRE_LATENCY="256/48000" setsid "$daemon" >>"$LOGFILE" 2>&1 < /dev/null &
+        echo "$!" > "$HEADLESS_PIDFILE"
+    fi
+
+    link_ports
+}
+
+cmd_gui() {
+    load_env
+    save_env
+    ensure_project
+    if ! command -v carla-patchbay >/dev/null 2>&1; then
+        echo "bb-vocal-chain: carla-patchbay not installed" >&2
+        return 1
+    fi
+
+    if [[ -S "$SOCKFILE" ]]; then
+        local payload
+        payload="$(python3 -c 'import json,sys; print(json.dumps({"cmd":"save_carxp","path":sys.argv[1]}))' "$PROJECT")"
+        sock_request "$payload" >/dev/null || true
+    fi
+
+    if unit_active; then
+        systemctl --user stop "$UNIT" || true
+    fi
+    stop_non_service
+
+    : > "$LOGFILE"
+    PIPEWIRE_LATENCY="256/48000" setsid carla-patchbay --cnprefix "$CLIENT_PREFIX" "$PROJECT" \
+        >>"$LOGFILE" 2>&1 < /dev/null &
+    echo "$!" > "$GUI_PIDFILE"
+
+    link_ports
+}
+
+cmd_presets() {
+    local daemon
+    if ! daemon="$(find_daemon)"; then
+        echo "bb-vocal-chain: bb-vocal-daemon not found" >&2
+        return 1
+    fi
+    "$daemon" --print-presets
+}
+
+cmd_get() {
+    if sock_request '{"cmd":"get"}'; then
+        return 0
+    fi
+    local daemon
+    if ! daemon="$(find_daemon)"; then
+        echo "bb-vocal-chain: bb-vocal-daemon not found" >&2
+        return 1
+    fi
+    "$daemon" --print-state
+}
+
+cmd_preset() {
+    local name="${POS_ARGS[0]:-}"
+    if [[ -z "$name" ]]; then
+        echo "Usage: bb-vocal-chain preset <name>" >&2
+        return 1
+    fi
+    local payload
+    payload="$(python3 -c 'import json,sys; print(json.dumps({"cmd":"preset","name":sys.argv[1]}))' "$name")"
+    local rc=0
+    sock_request "$payload" || rc=$?
+    if (( rc == 0 )); then
+        return 0
+    elif (( rc == 1 )); then
+        return 1
+    fi
+    local daemon
+    if ! daemon="$(find_daemon)"; then
+        echo "bb-vocal-chain: bb-vocal-daemon not found" >&2
+        return 1
+    fi
+    "$daemon" --preset-offline "$name"
+}
+
+cmd_set() {
+    if (( ${#POS_ARGS[@]} == 0 )); then
+        echo "Usage: bb-vocal-chain set <key=value ...>" >&2
+        return 1
+    fi
+    local payload
+    payload="$(python3 - "${POS_ARGS[@]}" <<'PYEOF'
+import json, sys
+vals = {}
+for item in sys.argv[1:]:
+    if "=" not in item:
+        print(f"Expected key=value, got: {item}", file=sys.stderr)
+        sys.exit(1)
+    k, v = item.split("=", 1)
+    k = k.strip()
+    vals[k] = int(float(v)) if k == "scale" else float(v)
+print(json.dumps({"cmd": "set", "values": vals}))
+PYEOF
+)"
+    local rc=0
+    sock_request "$payload" || rc=$?
+    if (( rc == 0 )); then
+        return 0
+    elif (( rc == 1 )); then
+        return 1
+    fi
+    local daemon
+    if ! daemon="$(find_daemon)"; then
+        echo "bb-vocal-chain: bb-vocal-daemon not found" >&2
+        return 1
+    fi
+    "$daemon" --set-offline "${POS_ARGS[@]}"
+}
+
+cmd_status() {
+    local quiet=0
+    if [[ "${POS_ARGS[0]:-}" == "--quiet" || "${POS_ARGS[0]:-}" == "-q" ]]; then
+        quiet=1
+    fi
+
+    local state="stopped"
+    local detail=""
+    if unit_active; then
+        state="running"
+        detail="service"
+    else
+        local p
+        p="$(read_pidfile "$GUI_PIDFILE" || true)"
+        if [[ -n "$p" ]]; then
+            state="running"
+            detail="gui pid $p"
+        else
+            p="$(find_carla_pid)"
+            if [[ -n "$p" ]]; then
+                state="running"
+                detail="pid $p"
+            fi
+        fi
+    fi
+
+    if (( quiet )); then
+        [[ "$state" == "running" ]]
+        return $?
+    fi
+
+    if [[ "$state" == "running" ]]; then
+        echo "running ($detail)"
+    else
+        echo "stopped"
+    fi
+    echo "PipeWire links:"
+    pw-link -l 2>/dev/null | awk '
+        /^[^ \t]/ {
+            hdr=$0; show=(hdr ~ /^(VocalChain|Carla)[^:]*:/); if (show) print "  " hdr; next
+        }
+        show { print "  " $0 }
+    ' || true
+    [[ "$state" == "running" ]]
+}
+
+cmd_reset() {
+    local tpl
+    if tpl="$(find_template)"; then
+        mkdir -p "$CFG_DIR"
+        cp "$tpl" "$PROJECT"
+    fi
+    if sock_request '{"cmd":"reset"}'; then
+        return 0
+    fi
+    local daemon
+    if daemon="$(find_daemon)"; then
+        "$daemon" --reset-offline
+    fi
+}
+
+parse_opts() {
+    while (( $# > 0 )); do
+        case "$1" in
+            --mic)
+                if (( $# < 2 )); then
+                    echo "bb-vocal-chain: --mic requires an argument" >&2
+                    exit 2
+                fi
+                ARG_MIC="$2"
+                shift 2
+                ;;
+            --cable)
+                if (( $# < 2 )); then
+                    echo "bb-vocal-chain: --cable requires an argument" >&2
+                    exit 2
+                fi
+                ARG_CABLE="$2"
+                shift 2
+                ;;
+            *)
+                POS_ARGS+=("$1")
+                shift
+                ;;
+        esac
+    done
+}
+
+SUBCMD="${1:-status}"
+shift || true
+parse_opts "$@"
+
+case "$SUBCMD" in
+    run-headless) cmd_run_headless ;;
+    start)        cmd_start ;;
+    gui)          cmd_gui ;;
+    stop)         cmd_stop ;;
+    status)       cmd_status ;;
+    relink)       load_env; save_env; link_ports ;;
+    presets)      cmd_presets ;;
+    get)          cmd_get ;;
+    preset)       cmd_preset ;;
+    set)          cmd_set ;;
+    reset)        cmd_reset ;;
+    -h|--help|help)
+        cat <<EOF
+Usage: bb-vocal-chain <start|gui|stop|status|relink|presets|get|preset|set|reset> [--mic <node>] [--cable <sink>]
+EOF
+        ;;
+    *)
+        echo "Unknown subcommand: $SUBCMD" >&2
+        exit 1
+        ;;
+esac

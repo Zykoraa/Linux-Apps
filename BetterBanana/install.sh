@@ -27,14 +27,21 @@ missing_pkgs() {
     local need=()
     pkg-config --exists libpipewire-0.3 2>/dev/null || need+=(pipewire)
     pkg-config --exists sndfile         2>/dev/null || need+=(sndfile)
-    pkg-config --exists Qt6Widgets      2>/dev/null || need+=(qt6)
-    command -v g++  >/dev/null || need+=(compiler)
-    command -v git  >/dev/null || need+=(git)
-    # moc ships separately from the Qt runtime on most distributions.
-    local moc
-    moc="$(qmake6 -query QT_HOST_LIBEXECS 2>/dev/null)/moc"
+    pkg-config --exists Qt6Widgets Qt6Network 2>/dev/null || need+=(qt6)
+    command -v g++   >/dev/null || need+=(compiler)
+    command -v git   >/dev/null || need+=(git)
+    command -v pactl >/dev/null || need+=(pactl)
+    # moc and rcc ship separately from the Qt runtime on most distributions.
+    local libexec moc rcc
+    libexec="$(qmake6 -query QT_HOST_LIBEXECS 2>/dev/null || true)"
+    moc="${libexec:+${libexec}/moc}"
+    rcc="${libexec:+${libexec}/rcc}"
     [ -x "$moc" ] || [ -x /usr/lib/qt6/moc ] || [ -x /usr/lib/qt6/libexec/moc ] \
-      || [ -x /usr/lib/x86_64-linux-gnu/qt6/libexec/moc ] || need+=(qt6-tools)
+      || [ -x /usr/lib/x86_64-linux-gnu/qt6/libexec/moc ] \
+      || [ -x /usr/lib64/qt6/libexec/moc ] || need+=(qt6-tools)
+    [ -x "$rcc" ] || [ -x /usr/lib/qt6/rcc ] || [ -x /usr/lib/qt6/libexec/rcc ] \
+      || [ -x /usr/lib/x86_64-linux-gnu/qt6/libexec/rcc ] \
+      || [ -x /usr/lib64/qt6/libexec/rcc ] || need+=(qt6-rcc)
     printf '%s\n' "${need[@]:-}"
 }
 

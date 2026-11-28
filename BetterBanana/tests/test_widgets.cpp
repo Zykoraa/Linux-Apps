@@ -102,6 +102,58 @@ int main(int c, char** v)
             "the meter tooltip keeps the per-column wording", m.toolTip());
     }
 
+    // 6. ElidedLabel preserves an owner-set tooltip when widened back.
+    {
+        ElidedLabel e("Podcast Mic");
+        e.setToolTip("Right-click to rename");
+        e.resize(60, 20);
+        QPixmap pm(e.size());
+        e.render(&pm);
+        chk(e.toolTip() == "Podcast Mic\nRight-click to rename",
+            "elided label appends owner tooltip when shortened", e.toolTip());
+        e.resize(400, 20);
+        e.render(&pm);
+        chk(e.toolTip() == "Right-click to rename",
+            "elided label restores owner tooltip once it fits", e.toolTip());
+    }
+
+    // 7. LevelMeter does not schedule redundant repaints on silent polls.
+    {
+        struct PaintSpy : public QObject {
+            int count = 0;
+            bool eventFilter(QObject*, QEvent* ev) override {
+                if (ev->type() == QEvent::Paint) ++count;
+                return false;
+            }
+        } spy;
+        LevelMeter m(2);
+        m.resize(20, 200);
+        m.show();
+        for (int i = 0; i < 4; ++i) {
+            QApplication::sendPostedEvents();
+            QApplication::processEvents();
+        }
+        m.installEventFilter(&spy);
+
+        const float silence[2] = { 0.0f, 0.0f };
+        for (int i = 0; i < 10; ++i) {
+            m.setLevels(silence, 2);
+            QApplication::sendPostedEvents();
+            QApplication::processEvents();
+        }
+        chk(spy.count == 0,
+            "silent polls do not schedule redundant LevelMeter repaints",
+            QString::number(spy.count));
+
+        const float loud[2] = { 0.5f, 0.25f };
+        m.setLevels(loud, 2);
+        QApplication::processEvents();
+        chk(spy.count >= 1,
+            "non-silent signal triggers LevelMeter repaint",
+            QString::number(spy.count));
+        m.hide();
+    }
+
     printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "ALL PASSED",
            fails, fails == 1 ? "" : "s");
     return fails ? 1 : 0;

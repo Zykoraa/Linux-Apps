@@ -21,6 +21,9 @@
 #include <QDialog>
 #include <QString>
 #include <QVector>
+#include <atomic>
+#include <cstdint>
+#include <memory>
 
 class CalibLevelBar;
 class QDoubleSpinBox;
@@ -60,7 +63,6 @@ private:
     void pollLevel();
     QString playbackSink() const;
     bool play(const QVector<float>& samples);
-    QVector<float> processed() const;
 
     bb::Shared* m_shm;
     int         m_strip;
@@ -73,8 +75,11 @@ private:
     float          m_measured = 0.0f;
 
     QProcess* m_rec = nullptr;
+    QProcess* m_playProc = nullptr;
     QTimer*   m_tick = nullptr;
     int       m_left = 0;
+    uint64_t  m_jobGen = 0;
+    std::shared_ptr<std::atomic<bool>> m_alive;
 
     // The input meter polls the engine's own strip level, so it needs to know
     // when the engine has stopped writing one.

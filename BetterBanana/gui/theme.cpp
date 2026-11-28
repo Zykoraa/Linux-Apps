@@ -228,32 +228,41 @@ QString buildStyleSheet(const Theme& t)
     // rule painted nothing at all for the whole life of the app.
     s += QString("QWidget[role=\"card\"]{background:%1;border:1px solid %2;border-radius:%3px;}")
             .arg(c(t.panel), c(t.border)).arg(radCard());
-    // Virtual inputs and virtual buses carry the distinction in the edge, not
-    // the fill: panelAlt is the face of every button and combo sitting on them,
-    // so a second plate colour would swallow its own controls.
     s += QString("QWidget[role=\"cardVirtual\"]{background:%1;border:1px solid %2;"
                  "border-radius:%3px;}").arg(c(t.panel), c(t.busB)).arg(radCard());
+    s += QString("QWidget[role=\"cardHwIn\"]{background:%1;border:1px solid %2;"
+                 "border-top:2px solid %3;border-radius:%4px;}")
+            .arg(c(t.panel), c(t.border), c(t.accent)).arg(radCard());
+    s += QString("QWidget[role=\"cardVirtIn\"]{background:%1;border:1px solid %2;"
+                 "border-top:2px solid %3;border-radius:%4px;}")
+            .arg(c(t.panel), c(t.border), c(t.busB)).arg(radCard());
+    s += QString("QWidget[role=\"cardBusA\"]{background:%1;border:1px solid %2;"
+                 "border-top:2px solid %3;border-radius:%4px;}")
+            .arg(c(t.panel), c(t.border), c(t.busA)).arg(radCard());
+    s += QString("QWidget[role=\"cardBusB\"]{background:%1;border:1px solid %2;"
+                 "border-top:2px solid %3;border-radius:%4px;}")
+            .arg(c(t.panel), c(t.border), c(t.busB)).arg(radCard());
+
+    s += QString("QFrame[role=\"toolbar\"]{background:%1;border-bottom:1px solid %2;}")
+            .arg(c(t.panel), c(t.border));
+    s += QString("QFrame[role=\"section\"]{background:transparent;border:1px solid %1;border-radius:%2px;}")
+            .arg(c(t.border)).arg(radCard());
+    s += QString("QFrame[role=\"vsep\"]{background:%1;border:0;min-width:1px;max-width:1px;}")
+            .arg(c(t.border));
 
     // A strip that is not soloed while something else is, and a strip whose
     // device is named but not attached. Both are states the engine already
     // knew about and the window never showed.
-    // A strip that a solo elsewhere has silenced. The first attempt blended
-    // toward bg and measured 1.03:1 against an undimmed card - which is to say
-    // it showed nothing. This steps away from the card in the direction there
-    // is room, and marks the edge in the solo colour so the reason is legible
-    // and not only the effect.
     {
         const QColor dimCard = bbcolor::nudge(t.panel, t.dark ? -7.0 : 7.0);
         s += QString("QWidget[role=\"card\"][dim=\"true\"],"
-                     "QWidget[role=\"cardVirtual\"][dim=\"true\"]"
+                     "QWidget[role=\"cardVirtual\"][dim=\"true\"],"
+                     "QWidget[role=\"cardHwIn\"][dim=\"true\"],"
+                     "QWidget[role=\"cardVirtIn\"][dim=\"true\"],"
+                     "QWidget[role=\"cardBusA\"][dim=\"true\"],"
+                     "QWidget[role=\"cardBusB\"][dim=\"true\"]"
                      "{background:%1;border-color:%2;}")
                 .arg(c(dimCard), c(bbcolor::mix(t.solo, t.panel, 0.55)));
-        // Deliberately no descendant rule for the labels inside a dimmed card.
-        // A "QWidget[role=...] QLabel" selector makes QStyleSheetStyle take
-        // over every label in every strip, and it then computes their size
-        // hints through the stylesheet box model - which widened the card's
-        // layout minimum from 140px to 166px, for all ten of them, whether or
-        // not anything was ever soloed. The plate and the edge carry the state.
     }
     s += QString("QLabel[role=\"header\"][nodev=\"true\"],"
                  "QLabel[role=\"headerA\"][nodev=\"true\"]"
@@ -300,6 +309,8 @@ QString buildStyleSheet(const Theme& t)
     // --- text -------------------------------------------------------------
     s += QString("QLabel{background:transparent;color:%1;}").arg(c(t.text));
     s += QString("QLabel[role=\"caption\"]{color:%1;font-size:%2px;}").arg(dim).arg(fsCaption());
+    s += QString("QLabel[role=\"secTitle\"]{color:%1;font-size:%2px;font-weight:bold;}").arg(dim).arg(fsCaption());
+    s += QString("QLabel[role=\"subTitle\"]{color:%1;font-size:%2px;font-weight:bold;}").arg(dim).arg(fsTiny());
     // Three five-letter words share a knob grid barely a hundred pixels wide,
     // directly above the values they name - so they can afford a step down
     // where a free-standing caption cannot.
@@ -372,23 +383,26 @@ QString buildStyleSheet(const Theme& t)
     s += QString("QPushButton[role]:hover{border-color:%1;color:%2;}")
             .arg(c(t.accent), c(t.text));
     s += QString("QPushButton[role]:disabled{color:%1;border-color:%1;}").arg(off);
-    // Five of these across one card, beside a fader and a meter.
-    s += QString("QPushButton[bus]{padding:2px 1px;font-size:%1px;}").arg(fsTiny());
-    // The preset bar carries words rather than two-letter chips, so it takes the
-    // control size and room to breathe instead of the chip metrics above.
+    // 2 rows hold A1..A3 over B1..B2 cleanly at full chip font size.
+    s += QString("QPushButton[bus]{padding:2px 2px;font-size:%1px;}").arg(fsChip());
+    // The preset bar and command bar carry words rather than two-letter chips.
     s += QString("QPushButton[role=\"preset\"]{padding:%1px %2px;font-size:%3px;}")
             .arg(px(3)).arg(px(9)).arg(fsControl());
+    s += QString("QPushButton[role=\"toolbtn\"]{padding:%1px %2px;font-size:%3px;font-weight:600;color:%4;}")
+            .arg(px(3)).arg(px(9)).arg(fsControl()).arg(c(t.text));
+    s += QString("QPushButton[role=\"clipbtn\"]{padding:%1px %2px;font-size:%3px;font-weight:bold;color:%4;}")
+            .arg(px(3)).arg(px(8)).arg(fsControl()).arg(dim);
+    s += QString("QPushButton[role=\"splitEdit\"]{padding:2px 3px;font-size:%1px;font-weight:bold;"
+                 "color:%2;min-width:%3px;max-width:%4px;}")
+            .arg(fsChip()).arg(dim).arg(px(16)).arg(px(20));
 
     struct RoleColour { const char* role; QColor col; };
     const RoleColour roles[] = {
         { "busA", t.busA }, { "busB", t.busB }, { "mute", t.mute }, { "solo", t.solo },
         { "mono", t.mono }, { "eq",   t.eqOn }, { "rec",  t.rec  }, { "accent", t.accent },
-        // The preset bar: the one that is loaded reads as lit, like every other
-        // state in the console.
         { "preset", t.accent },
-        // The off half of the record indicator's pulse. Recording is the one
-        // state in this app that is destructive to get wrong, and a static red
-        // chip looks the same as a chip that is merely armed.
+        { "toolbtn", t.accent },
+        { "clipbtn", t.mute },
         { "recdim", bbcolor::mix(t.rec, t.panel, 0.55) },
     };
     for (const auto& r0 : roles) {

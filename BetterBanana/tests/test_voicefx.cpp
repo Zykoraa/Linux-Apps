@@ -532,6 +532,37 @@ int main()
         chk(big < 5.0, "reverb: and does not run away");
     }
 
+    // --- hardening: NaN/Inf guards & autotune toggle restore ----------------
+    {
+        const float nanv = std::nanf("");
+        Echo ec; ec.configure((float)SR, nanv, nanv, nanv);
+        chk(!ec.active && std::isfinite(ec.process(0.5f)), "Echo rejects NaN config safely");
+        PitchShifter ps; ps.set_active(true); ps.set_semitones(nanv);
+        chk(std::isfinite(ps.tap(nanv)) && std::isfinite(ps.process(nanv)),
+            "PitchShifter handles NaN without hanging or OOB");
+        Chorus ch; ch.configure((float)SR, nanv, nanv, nanv);
+        chk(!ch.active && std::isfinite(ch.process(nanv)), "Chorus guards NaN cleanly");
+
+        auto shm = std::make_unique<Shared>();
+        set_defaults(shm.get());
+        VoiceFxChain fx; fx.configure((float)SR);
+        shm->strip[0].fx.on.store(1);
+        shm->strip[0].fx.pitch.store(5.0f);
+        shm->strip[0].fx.tune_on.store(1);
+        fx.update(shm->strip[0].fx, (float)SR);
+        for (int i = 0; i < 4096; ++i)
+            (void)fx.process(0, 0.4f * (float)std::sin(2.0 * M_PI * 220.0 * i / SR));
+        // Emulate non-zero active correction before disabling autotune.
+        fx.tune_corr = 0.75f;
+        fx.pitch[0].ratio = std::pow(2.0f, 5.75f / 12.0f);
+        shm->strip[0].fx.tune_on.store(0);
+        fx.update(shm->strip[0].fx, (float)SR);
+        near(fx.pitch[0].ratio, std::pow(2.0f, 5.0f / 12.0f), 1e-4,
+             "disabling tune_on restores exact manual pitch ratio");
+        chk(fx.tune_corr == 0.0f && fx.tune_target == 0.0f,
+            "and clears lingering tune correction");
+    }
+
     std::printf("%d/%d checks passed\n", g_total - g_fail, g_total);
     return g_fail ? 1 : 0;
 }

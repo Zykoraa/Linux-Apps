@@ -2,11 +2,13 @@
 // No Q_OBJECT here (nothing emits), so this header needs no moc pass.
 #pragma once
 
+#include <QColor>
 #include <QComboBox>
-#include <QLabel>
 #include <QElapsedTimer>
-#include <QWidget>
+#include <QLabel>
+#include <QLinearGradient>
 #include <QVector>
+#include <QWidget>
 #include <functional>
 
 // Thin horizontal bar showing how much gain something is removing. Used for
@@ -82,6 +84,12 @@ private:
     QElapsedTimer  m_clock;     // ballistics in time, not in frames
     qint64         m_lastMs = 0;
     QVector<qint64> m_holdAt;   // when each hold was set
+
+    mutable int             m_cachedTheme = -1;
+    mutable int             m_gradTop = -1;
+    mutable int             m_gradBot = -1;
+    mutable QColor          m_cut, m_ghost, m_grid, m_ref, m_fastCol, m_textCol, m_haloCol;
+    mutable QLinearGradient m_grad;
 };
 
 // A label that shortens rather than clipping. Card headers carry user-chosen
@@ -99,6 +107,12 @@ public:
 
 protected:
     void paintEvent(QPaintEvent*) override;
+    bool event(QEvent*) override;
+
+private:
+    QString m_baseTip;
+    bool    m_elideTipActive = false;
+    bool    m_settingTip = false;
 };
 
 // A bus's parametric EQ, small. A bus card carries fewer controls than a strip,

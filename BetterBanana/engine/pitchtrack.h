@@ -39,6 +39,8 @@ struct PitchEstimate {
 inline float pt_frame_hz(const float* x, float sr, float fmin, float fmax,
                          float* clarity_out)
 {
+    if (clarity_out) *clarity_out = 0.0f;
+    if (!(sr > 0.0f) || !(fmin > 0.0f) || !(fmax > fmin)) return 0.0f;
     static thread_local std::vector<float> re, im, win, buf;
     if (win.size() != (size_t)kPtFrame) {
         win.resize(kPtFrame);
@@ -99,7 +101,8 @@ inline float pt_frame_hz(const float* x, float sr, float fmin, float fmax,
     // Parabolic interpolation, so the answer is not quantised to whole samples.
     const float a = n[pick - 1], b = n[pick], c = n[pick + 1];
     const float den = a - 2 * b + c;
-    const float off = std::fabs(den) < 1e-9f ? 0.0f : 0.5f * (a - c) / den;
+    const float raw_off = std::fabs(den) < 1e-9f ? 0.0f : 0.5f * (a - c) / den;
+    const float off = std::clamp(raw_off, -1.0f, 1.0f);
     if (clarity_out) *clarity_out = b;
     return sr / (float(pick) + off);
 }

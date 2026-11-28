@@ -146,18 +146,22 @@ inline void apply_stream_setup(Shared* s, const StreamSetupPlan& plan)
     const int b = plan.bus;
     for (const auto& a : plan.actions) {
         switch (a.kind) {
-        case StreamSetupAction::ClaimBus:
+        case StreamSetupAction::ClaimBus: {
+            ShmWriteLock lk;
             routing_write_begin(s->routing);
             std::snprintf(s->routing.bus_out[b], kNameLen, "%s", kStreamSinkName);
             s->routing.bus_out_desc[b][0] = 0;
             ++s->routing.bus_out_gen[b];
             routing_write_end(s->routing);
             break;
-        case StreamSetupAction::LabelBus:
-            s->labels.seq.fetch_add(1, std::memory_order_acq_rel);
+        }
+        case StreamSetupAction::LabelBus: {
+            ShmWriteLock lk;
+            seqlock_write_begin(s->labels.seq);
             std::snprintf(s->labels.bus[b], kLabelLen, "%s", "STREAM");
-            s->labels.seq.fetch_add(1, std::memory_order_release);
+            seqlock_write_end(s->labels.seq);
             break;
+        }
         case StreamSetupAction::RouteStrip:
             s->strip[a.strip].bus_on[b].store(1);
             break;

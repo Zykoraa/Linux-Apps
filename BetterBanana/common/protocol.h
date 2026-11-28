@@ -8,24 +8,109 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
+#include <string>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace bb {
 
 constexpr uint32_t kMagic      = 0x42423031;   // 'BB01'
-constexpr uint32_t kVersion    = 15;
-constexpr const char* kShmName = "/betterbanana.state";
+constexpr uint32_t kVersion    = 16;
 
 // The segment every component maps. BB_SHM names another one, so a test
 // engine (with its own PipeWire, see tests/isolated.sh) never touches the live
-// mixer's state.
+// mixer's state. Default is namespaced per-UID so another local user cannot
+// collide with or pre-create it.
 inline const char* shm_name()
 {
     const char* e = std::getenv("BB_SHM");
-    return e && *e ? e : kShmName;
+    if (e && *e) return e;
+    static char buf[64] = {};
+    if (!buf[0])
+        std::snprintf(buf, sizeof(buf), "/betterbanana.%u.state", (unsigned)geteuid());
+    return buf;
+}
+
+// Per-user runtime directory for lock/socket files (never falls back to /tmp).
+inline std::string shm_runtime_dir()
+{
+    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+    if (xdg && *xdg) return xdg;
+    const char* xdg_state = std::getenv("XDG_STATE_HOME");
+    const char* home = std::getenv("HOME");
+    std::string base = (xdg_state && *xdg_state)
+        ? std::string(xdg_state)
+        : (std::string(home && *home ? home : ".") + "/.local/state");
+    mkdir(base.c_str(), 0700);
+    std::string app = base + "/betterbanana";
+    mkdir(app.c_str(), 0700);
+    std::string run = app + "/run";
+    mkdir(run.c_str(), 0700);
+    chmod(run.c_str(), 0700);
+    return run;
+}
+
+inline std::string shm_lock_path(const char* suffix)
+{
+    const char* name = shm_name();
+    std::string tag;
+    for (const char* p = name; *p; ++p) {
+        const unsigned char c = (unsigned char)*p;
+        if (c == '/' && tag.empty()) continue;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+            tag += (char)c;
+        } else {
+            tag += '_';
+        }
+    }
+    if (tag.empty()) tag = "betterbanana";
+    return shm_runtime_dir() + "/" + tag + "." + suffix;
+}
+
+// Inter-process advisory lock serializing multi-writer SHM updates (seqlocks
+// and command queue) so concurrent GUI / bb-ctl / engine writers cannot race.
+struct ShmWriteLock {
+    int fd = -1;
+    explicit ShmWriteLock(const char* suffix = "shm.lock")
+    {
+        const std::string p = shm_lock_path(suffix);
+        fd = open(p.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+        }
+    }
+    ~ShmWriteLock()
+    {
+        if (fd >= 0) {
+            flock(fd, LOCK_UN);
+            close(fd);
+        }
+    }
+    ShmWriteLock(const ShmWriteLock&) = delete;
+    ShmWriteLock& operator=(const ShmWriteLock&) = delete;
+};
+
+// Verifies an opened SHM descriptor belongs to the calling user, is private
+// (mode 0600, no group/other bits), and is at least `min_size` bytes so mmap
+// access cannot SIGBUS.
+inline bool shm_validate_fd(int fd, size_t min_size, bool check_size = true)
+{
+    if (fd < 0) return false;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+    if (st.st_uid != geteuid()) return false;
+    if ((st.st_mode & 077) != 0) return false;
+    if (check_size && (size_t)st.st_size < min_size) return false;
+    return true;
 }
 
 // The null sink a screen share transmits. Audio played into it is inaudible in
@@ -361,9 +446,18 @@ struct Routing {
 };
 
 enum Command : int32_t {
-    kCmdNone = 0, kCmdReconnect, kCmdResetMeters, kCmdQuit,
+    kCmdNone = 0, kCmdResetMeters, kCmdQuit,
     kCmdRecStart, kCmdRecStop, kCmdPlayStart, kCmdPlayStop, kCmdVbanReload,
     kCmdClearClip, kCmdResetLoudness
+};
+
+// Bounded ring of engine commands so rapid bursts (e.g. preset load + click)
+// are never overwritten in a single slot. Multi-producer writes serialize
+// under ShmWriteLock; the engine control loop consumes sequentially via `wr`.
+struct CmdQueue {
+    static constexpr uint32_t kCap = 16;
+    au wr;
+    ai slots[kCap];
 };
 
 // The timing-test click. Period is deliberately longer than Delay::kMaxMs: at
@@ -482,8 +576,7 @@ struct Shared {
     ai  stream_guard_mode;
     StreamStatus stream;
 
-    au  cmd_seq;                  // GUI bumps after setting cmd
-    ai  cmd;
+    CmdQueue cmds;
 };
 
 // Returns nullptr-safe compatibility check for a mapped segment.
@@ -494,6 +587,20 @@ inline bool shm_compatible(const Shared* s)
              && s->struct_size.load() == (uint32_t)sizeof(Shared);
 }
 
+inline void seqlock_write_begin(au& seq)
+{
+    uint32_t s = seq.load(std::memory_order_relaxed);
+    if (s & 1u) ++s; // heal a writer killed mid-update under ShmWriteLock
+    seq.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+inline void seqlock_write_end(au& seq)
+{
+    const uint32_t s = seq.load(std::memory_order_relaxed);
+    seq.store((s & 1u) ? (s + 1) : (s + 2), std::memory_order_release);
+}
+
 // Reads the custom labels; returns false if the caller should retry.
 inline bool labels_read(const Labels& l, char strip[kStrips][kLabelLen],
                         char bus[kBuses][kLabelLen])
@@ -502,11 +609,15 @@ inline bool labels_read(const Labels& l, char strip[kStrips][kLabelLen],
     if (s0 & 1u) return false;
     std::memcpy(strip, l.strip, sizeof(char) * kStrips * kLabelLen);
     std::memcpy(bus,   l.bus,   sizeof(char) * kBuses  * kLabelLen);
-    return l.seq.load(std::memory_order_acquire) == s0;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (l.seq.load(std::memory_order_relaxed) != s0) return false;
+    for (int i = 0; i < kStrips; ++i) strip[i][kLabelLen - 1] = 0;
+    for (int b = 0; b < kBuses;  ++b) bus  [b][kLabelLen - 1] = 0;
+    return true;
 }
 
-inline void routing_write_begin(Routing& r) { r.seq.fetch_add(1, std::memory_order_acq_rel); }
-inline void routing_write_end  (Routing& r) { r.seq.fetch_add(1, std::memory_order_release); }
+inline void routing_write_begin(Routing& r) { seqlock_write_begin(r.seq); }
+inline void routing_write_end  (Routing& r) { seqlock_write_end(r.seq); }
 
 // Returns false if the caller should retry.
 inline bool routing_read(const Routing& r, uint32_t& seen,
@@ -525,10 +636,54 @@ inline bool routing_read(const Routing& r, uint32_t& seen,
     if (outd) std::memcpy(outd, r.bus_out_desc, sizeof(char) * kPhysBuses * kNameLen);
     if (hwg)  std::memcpy(hwg,  r.hw_in_gen,    sizeof(uint32_t) * kHwStrips);
     if (outg) std::memcpy(outg, r.bus_out_gen,  sizeof(uint32_t) * kPhysBuses);
-    const uint32_t s1 = r.seq.load(std::memory_order_acquire);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t s1 = r.seq.load(std::memory_order_relaxed);
     if (s0 != s1) return false;
+    for (int i = 0; i < kHwStrips;  ++i) { hw[i][kNameLen - 1] = 0; if (hwd) hwd[i][kNameLen - 1] = 0; }
+    for (int b = 0; b < kPhysBuses; ++b) { out[b][kNameLen - 1] = 0; if (outd) outd[b][kNameLen - 1] = 0; }
     seen = s1;
     return true;
+}
+
+inline bool vban_read(const VbanConfig& v, VbanOutCfg out[kVbanStreams],
+                      VbanInCfg in[kVbanStreams], uint32_t* seen_out = nullptr)
+{
+    const uint32_t s0 = v.seq.load(std::memory_order_acquire);
+    if (s0 & 1u) return false;
+    std::memcpy(out, v.out, sizeof(VbanOutCfg) * kVbanStreams);
+    std::memcpy(in,  v.in,  sizeof(VbanInCfg)  * kVbanStreams);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t s1 = v.seq.load(std::memory_order_relaxed);
+    if (s0 != s1) return false;
+    for (int i = 0; i < kVbanStreams; ++i) {
+        out[i].name[sizeof(out[i].name) - 1] = 0;
+        out[i].host[sizeof(out[i].host) - 1] = 0;
+        in[i].name[sizeof(in[i].name) - 1]   = 0;
+    }
+    if (seen_out) *seen_out = s1;
+    return true;
+}
+
+inline bool rec_paths_read(const Recorder& r, char rec_out[kNameLen], char play_out[kNameLen])
+{
+    const uint32_t s0 = r.cfg_seq.load(std::memory_order_acquire);
+    if (s0 & 1u) return false;
+    std::memcpy(rec_out,  r.rec_path,  kNameLen);
+    std::memcpy(play_out, r.play_path, kNameLen);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (r.cfg_seq.load(std::memory_order_relaxed) != s0) return false;
+    rec_out[kNameLen - 1]  = 0;
+    play_out[kNameLen - 1] = 0;
+    return true;
+}
+
+inline void send_cmd(Shared* s, Command c)
+{
+    if (!s || c == kCmdNone) return;
+    ShmWriteLock lk;
+    const uint32_t w = s->cmds.wr.load(std::memory_order_relaxed);
+    s->cmds.slots[w % CmdQueue::kCap].store((int32_t)c, std::memory_order_relaxed);
+    s->cmds.wr.store(w + 1, std::memory_order_release);
 }
 
 // A strip's mix settings as a fresh engine starts them. Hardware strips
@@ -655,8 +810,8 @@ inline void set_defaults(Shared* s)
     s->stream.dup_dropped.store(0);
     s->stream.relink_fights.store(0);
 
-    s->cmd.store(kCmdNone);
-    s->cmd_seq.store(0);
+    s->cmds.wr.store(0);
+    for (uint32_t i = 0; i < CmdQueue::kCap; ++i) s->cmds.slots[i].store(kCmdNone);
 }
 
 } // namespace bb

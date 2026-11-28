@@ -38,6 +38,7 @@ public:
         std::memset(m_buf, 0, sizeof(m_buf));
         m_w = 0;
         m_frames = m_want;
+        m_started = false;
     }
 
     // Set from the control thread's value once per block, never mid-block.
@@ -55,10 +56,13 @@ public:
     // Interleaved stereo, in place. `n` frames.
     void process(float* io, int n)
     {
-        // Adopt a new length only between blocks. Changing it inside one would
-        // read from a part of the ring that has not been written yet.
-        m_frames = m_want;
-        if (m_frames <= 0) {
+        if (!m_started) {
+            m_frames = m_want;
+            m_started = true;
+        }
+        const int old = m_frames;
+        const int want = m_want;
+        if (old == want && old <= 0) {
             // Still keep the ring fed, so switching the delay back on does not
             // replay whatever was in it the last time it was used.
             for (int i = 0; i < n; ++i) {
@@ -68,14 +72,33 @@ public:
             }
             return;
         }
+        const int xf = old != want ? std::min(n, 32) : 0;
         for (int i = 0; i < n; ++i) {
-            const int r = (m_w - m_frames + m_cap) % m_cap;
-            const float l = m_buf[r * 2], rr = m_buf[r * 2 + 1];
-            m_buf[m_w * 2] = io[i * 2];
-            m_buf[m_w * 2 + 1] = io[i * 2 + 1];
-            io[i * 2] = l; io[i * 2 + 1] = rr;
+            const float inL = io[i * 2], inR = io[i * 2 + 1];
+            float outL = inL, outR = inR;
+            if (want > 0) {
+                const int r = (m_w - want + m_cap) % m_cap;
+                outL = m_buf[r * 2];
+                outR = m_buf[r * 2 + 1];
+            }
+            if (i < xf) {
+                float oldL = inL, oldR = inR;
+                if (old > 0) {
+                    const int ro = (m_w - old + m_cap) % m_cap;
+                    oldL = m_buf[ro * 2];
+                    oldR = m_buf[ro * 2 + 1];
+                }
+                const float t = float(i + 1) / float(xf + 1);
+                outL = oldL + (outL - oldL) * t;
+                outR = oldR + (outR - oldR) * t;
+            }
+            m_buf[m_w * 2] = inL;
+            m_buf[m_w * 2 + 1] = inR;
+            io[i * 2] = outL;
+            io[i * 2 + 1] = outR;
             m_w = m_w + 1 == m_cap ? 0 : m_w + 1;
         }
+        m_frames = want;
     }
 
 private:
@@ -87,6 +110,7 @@ private:
     int   m_cap = kMaxFrames;
     int   m_w = 0;
     int   m_frames = 0, m_want = 0;
+    bool  m_started = false;
 };
 
 // What a set of device latencies implies for alignment: hold everything back to

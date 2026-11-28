@@ -14,9 +14,13 @@
 #include <QByteArray>
 #include <QDialog>
 #include <QElapsedTimer>
+#include <QPainterPath>
+#include <QRectF>
 #include <QString>
 #include <QVector>
 #include <QWidget>
+
+class QCloseEvent;
 
 class QCheckBox;
 class QComboBox;
@@ -109,6 +113,22 @@ private:
     // puts two bands on 300 Hz and two on 3400 Hz, and the second of each pair
     // was drawn exactly under the first, so it could never be clicked.
     mutable double m_fan[bb::kEqBands];
+
+    // Cached biquads and sweeps so 20 Hz spectrum-only repaints do not
+    // redesign all 12 filters and sweep every pixel column on every frame.
+    mutable bool         m_cacheValid = false;
+    mutable float        m_cSr = 0.0f;
+    mutable float        m_cPreamp = 0.0f;
+    mutable bool         m_cLive[bb::kEqBands] = {};
+    mutable int          m_cType[bb::kEqBands] = {};
+    mutable float        m_cFreq[bb::kEqBands] = {};
+    mutable float        m_cQ[bb::kEqBands] = {};
+    mutable float        m_cGain[bb::kEqBands] = {};
+    mutable double       m_cRange = 0.0;
+    mutable QRectF       m_cPlot;
+    mutable bb::Biquad   m_cBand[bb::kEqBands];
+    mutable QPainterPath m_cBandPath[bb::kEqBands];
+    mutable QPainterPath m_cSumPath;
 };
 
 // The full editor for one EQ block: profile bar, curve, twelve band rows,
@@ -209,6 +229,10 @@ public:
     // a bus is pointed at a different pair of headphones.
     static QString applyRemembered(bb::Shared* shm, int bus, const QString& device);
 
+protected:
+    void closeEvent(QCloseEvent*) override;
+    void reject() override;
+
 private slots:
     void refreshIndex();
     void applyFilter();
@@ -220,6 +244,7 @@ private:
         QString path;      // "oratory1990/over-ear/Sennheiser%20HD%20650"
         QString source;    // "oratory1990"
         QString rig;       // "GRAS 43AG-7", often empty
+        QString searchHay; // precomputed name + source + rig
     };
 
     bool loadIndex(QString* err = nullptr);
@@ -242,6 +267,8 @@ private:
     QPushButton* m_refresh = nullptr;
     QNetworkAccessManager* m_net = nullptr;
     QNetworkReply* m_reply = nullptr;   // non-null only while a GET is in flight
+    QTimer*        m_filterTimer = nullptr;
+    bool           m_closing = false;
     QVector<Entry> m_all;
     QString m_device;      // node name of the sink this bus drives, if any
 };

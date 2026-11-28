@@ -19,6 +19,8 @@ install -m755 "$ROOT/build/bb-engine" "$ROOT/build/bb-gui" "$ROOT/build/bb-ctl" 
 install -m755 "$ROOT/tools/bb-health" "$BIN/bb-health"
 install -m755 "$ROOT/tools/bb-stream-setup" "$BIN/bb-stream-setup"
 install -m755 "$ROOT/tools/bb-autoeq" "$BIN/bb-autoeq"
+install -m755 "$ROOT/tools/bb-vocal-chain" "$BIN/bb-vocal-chain"
+install -m755 "$ROOT/tools/bb-vocal-daemon" "$BIN/bb-vocal-daemon"
 # mic-gain is a sibling tool, not part of BetterBanana -- it shares no code and
 # is useful on its own. But the mixer's "Engine -> Analyse microphone" menu
 # opens it, so a BetterBanana install that skipped it would leave that menu
@@ -57,6 +59,8 @@ install -m644 "$ROOT/packaging/betterbanana.xml"            "$SHARE/mime/package
 sed -i "s|^Exec=bb-gui|Exec=$BIN/bb-gui|" "$APPS/betterbanana.desktop"
 install -m644 "$ROOT/packaging/betterbanana-engine.service" "$UNITS/betterbanana-engine.service"
 install -m644 "$ROOT/packaging/betterbanana-health.service" "$UNITS/betterbanana-health.service"
+install -m644 "$ROOT/packaging/betterbanana-vocal.service"  "$UNITS/betterbanana-vocal.service"
+install -Dm644 "$ROOT/packaging/vocal-chain.carxp" "$SHARE/betterbanana/vocal-chain.carxp"
 
 # The stream sink used to come from a PipeWire config file, which only took
 # effect after logging out. The engine creates it itself now, so remove the

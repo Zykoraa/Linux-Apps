@@ -12,6 +12,9 @@
 
 #include <QApplication>
 #include <QKeyEvent>
+#include <QLabel>
+#include <QMouseEvent>
+#include <QPushButton>
 #include <QWheelEvent>
 #include <cmath>
 #include <cstdio>
@@ -145,6 +148,72 @@ int main(int argc, char** argv)
         keyUp(k);
         chk(said.contains("No stream bus"), "with no stream bus it points at the setup");
         s->stream.bus.store(2);
+    }
+
+    // --- pullFromShm rounding & signal-blocker safety ----------------------
+    {
+        s->strip[0].eq_low.store(5.3f);
+        s->strip[0].eq_mid.store(5.9f);
+        s->strip[0].eq_high.store(-5.3f);
+        s->strip[0].pan_x.store(0.29f);
+        StripWidget sw(s, 0, true, "HW IN 1");
+        sw.pullFromShm();
+
+        QList<int> kvals;
+        for (Knob* k : sw.findChildren<Knob*>()) kvals.push_back(k->value());
+        chk(kvals.contains(53) && kvals.contains(59) && kvals.contains(-53),
+            "pullFromShm uses qRound instead of truncating floats");
+        auto* xy = sw.findChild<XYPad*>();
+        chk(xy && xy->xValue() == 29, "pullFromShm rounds pan_x accurately");
+        chk(std::fabs(s->strip[0].eq_low.load() - 5.3f) < 1e-6f
+            && std::fabs(s->strip[0].pan_x.load() - 0.29f) < 1e-6f,
+            "pullFromShm blocks feedback signals back into SHM");
+    }
+
+    // --- Phase 3: split EQ/FX edit buttons, collapsible DSP, gain-label dblclick ---
+    {
+        s->strip[0].gain_db.store(-12.0f);
+        StripWidget sw(s, 0, true, "HW IN 1");
+        sw.pullFromShm();
+
+        int eqIdx = -1, fxIdx = -1;
+        QObject::connect(&sw, &StripWidget::eqEditRequested, [&](int idx) { eqIdx = idx; });
+        QObject::connect(&sw, &StripWidget::fxEditRequested, [&](int idx) { fxIdx = idx; });
+
+        auto* eqEdit = sw.findChild<QPushButton*>("stripEqEdit");
+        auto* fxEdit = sw.findChild<QPushButton*>("stripFxEdit");
+        chk(eqEdit != nullptr, "strip has split EQ edit button");
+        chk(fxEdit != nullptr, "strip has split FX edit button");
+        if (eqEdit) eqEdit->click();
+        if (fxEdit) fxEdit->click();
+        chk(eqIdx == 0, "left-clicking strip EQ edit button emits eqEditRequested");
+        chk(fxIdx == 0, "left-clicking strip FX edit button emits fxEditRequested");
+
+        chk(sw.isDspVisible(), "DSP knobs start visible");
+        sw.setDspVisible(false);
+        chk(!sw.isDspVisible(), "setDspVisible(false) collapses DSP panel");
+        chk(sendKnob(sw) != nullptr && sendKnob(sw)->isEnabled(),
+            "STREAM knob stays present and enabled with DSP collapsed");
+        s->strip[0].gain_db.store(-6.0f);
+        sw.pullFromShm();
+        chk(std::fabs(s->strip[0].gain_db.load() - (-6.0f)) < 1e-6f,
+            "pullFromShm works cleanly with DSP collapsed");
+        sw.setDspVisible(true);
+        chk(sw.isDspVisible(), "setDspVisible(true) restores DSP panel");
+
+        QLabel* gainLbl = nullptr;
+        for (QLabel* l : sw.findChildren<QLabel*>()) {
+            if (l->property("role").toString() == "gain") { gainLbl = l; break; }
+        }
+        chk(gainLbl != nullptr, "strip has gain readout label");
+        if (gainLbl) {
+            QMouseEvent dbl(QEvent::MouseButtonDblClick, QPointF(5, 5),
+                            gainLbl->mapToGlobal(QPointF(5, 5)),
+                            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(gainLbl, &dbl);
+        }
+        chk(std::fabs(s->strip[0].gain_db.load()) < 1e-6f,
+            "double-clicking gain label resets gain_db to 0.0 dB");
     }
 
     std::printf("%d/%d checks passed\n", g_total - g_fail, g_total);

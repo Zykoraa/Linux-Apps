@@ -43,30 +43,33 @@ struct FxValues {
 
 inline void fx_apply(VoiceFx& p, const FxValues& v)
 {
-    auto cl = [](float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); };
-    p.pitch.store(cl(v.pitch, -12.0f, 12.0f));
+    auto cl = [](float x, float lo, float hi, float dflt) {
+        if (!std::isfinite(x)) return dflt;
+        return x < lo ? lo : (x > hi ? hi : x);
+    };
+    p.pitch.store(cl(v.pitch, -12.0f, 12.0f, 0.0f));
     p.formant_on.store(v.formant_on ? 1 : 0);
-    p.formant.store(cl(v.formant, -12.0f, 12.0f));
-    p.drive.store(cl(v.drive, 0.0f, 10.0f));
-    p.ring_hz.store(cl(v.ring_hz, 0.0f, 2000.0f));
-    p.ring_mix.store(cl(v.ring_mix, 0.0f, 1.0f));
+    p.formant.store(cl(v.formant, -12.0f, 12.0f, 0.0f));
+    p.drive.store(cl(v.drive, 0.0f, 10.0f, 0.0f));
+    p.ring_hz.store(cl(v.ring_hz, 0.0f, 2000.0f, 0.0f));
+    p.ring_mix.store(cl(v.ring_mix, 0.0f, 1.0f, 0.0f));
     p.bits.store(v.bits <= 0 ? 0 : (v.bits < 2 ? 2 : (v.bits > 15 ? 15 : v.bits)));
     p.downsample.store(v.downsample < 1 ? 1 : (v.downsample > 64 ? 64 : v.downsample));
-    p.echo_ms.store(cl(v.echo_ms, 0.0f, 1000.0f));
-    p.echo_fb.store(cl(v.echo_fb, 0.0f, 0.95f));
-    p.echo_mix.store(cl(v.echo_mix, 0.0f, 1.0f));
-    p.chorus_ms.store(cl(v.chorus_ms, 0.0f, 12.0f));
-    p.chorus_hz.store(cl(v.chorus_hz, 0.0f, 8.0f));
-    p.chorus_mix.store(cl(v.chorus_mix, 0.0f, 1.0f));
-    p.reverb_size.store(cl(v.reverb_size, 0.0f, 1.0f));
-    p.reverb_damp.store(cl(v.reverb_damp, 0.0f, 1.0f));
-    p.reverb_mix.store(cl(v.reverb_mix, 0.0f, 1.0f));
+    p.echo_ms.store(cl(v.echo_ms, 0.0f, 1000.0f, 0.0f));
+    p.echo_fb.store(cl(v.echo_fb, 0.0f, 0.95f, 0.0f));
+    p.echo_mix.store(cl(v.echo_mix, 0.0f, 1.0f, 0.0f));
+    p.chorus_ms.store(cl(v.chorus_ms, 0.0f, 12.0f, 0.0f));
+    p.chorus_hz.store(cl(v.chorus_hz, 0.0f, 8.0f, 0.0f));
+    p.chorus_mix.store(cl(v.chorus_mix, 0.0f, 1.0f, 0.0f));
+    p.reverb_size.store(cl(v.reverb_size, 0.0f, 1.0f, 0.5f));
+    p.reverb_damp.store(cl(v.reverb_damp, 0.0f, 1.0f, 0.5f));
+    p.reverb_mix.store(cl(v.reverb_mix, 0.0f, 1.0f, 0.0f));
     p.tune_on.store(v.tune_on ? 1 : 0);
-    p.tune_speed_ms.store(cl(v.tune_speed_ms, 0.0f, 400.0f));
-    p.tune_amount.store(cl(v.tune_amount, 0.0f, 1.0f));
+    p.tune_speed_ms.store(cl(v.tune_speed_ms, 0.0f, 400.0f, 40.0f));
+    p.tune_amount.store(cl(v.tune_amount, 0.0f, 1.0f, 1.0f));
     p.tune_key.store(v.tune_key < 0 ? 0 : (v.tune_key > 11 ? 11 : v.tune_key));
     p.tune_scale.store(v.tune_scale < 0 ? 0 : (v.tune_scale > 2 ? 2 : v.tune_scale));
-    p.gain_db.store(cl(v.gain_db, -24.0f, 24.0f));
+    p.gain_db.store(cl(v.gain_db, -24.0f, 24.0f, 0.0f));
 }
 
 inline FxValues fx_capture(const VoiceFx& p)

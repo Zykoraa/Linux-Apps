@@ -111,7 +111,17 @@ public:
         }
         m_subLen = (int)std::lround(m_sr * kSubMs / 1000.0);
         if (m_subLen < 1) m_subLen = 1;
+        for (int b = 0; b < kBins; ++b)
+            m_binLin[b] = std::pow(10.0, (bin_lufs(b) - kOffset) / 10.0);
         reset_all();
+    }
+
+    // Stagger sub-block close boundaries across buses so five buses never run
+    // update_integrated() in the exact same audio callback.
+    void set_phase_offset(int samples)
+    {
+        if (m_subLen > 0)
+            m_subN = ((samples % m_subLen) + m_subLen) % m_subLen;
     }
 
     // Everything, including the filters. For a stream that has just started.
@@ -146,8 +156,10 @@ public:
     {
         for (int i = 0; i < n; ++i) {
             for (int c = 0; c < 2; ++c) {
-                const double y = m_hp[c].process(m_shelf[c].process((double)in[i * 2 + c]));
-                m_acc[c] += y * y;
+                const float s = in[i * 2 + c];
+                const double x = std::isfinite(s) ? (double)s : 0.0;
+                const double y = m_hp[c].process(m_shelf[c].process(x));
+                if (std::isfinite(y)) m_acc[c] += y * y;
             }
             if (++m_subN >= m_subLen) close_sub();
         }
@@ -219,7 +231,7 @@ private:
         long long n = 0;
         for (int b = 0; b < kBins; ++b) {
             if (!m_hist[b]) continue;
-            sum += m_hist[b] * std::pow(10.0, (bin_lufs(b) - kOffset) / 10.0);
+            sum += m_hist[b] * m_binLin[b];
             n   += m_hist[b];
         }
         if (n == 0) { m_int = kSilence; return; }
@@ -229,7 +241,7 @@ private:
         sum = 0.0; n = 0;
         for (int b = 0; b < kBins; ++b) {
             if (!m_hist[b] || bin_lufs(b) <= relGate) continue;
-            sum += m_hist[b] * std::pow(10.0, (bin_lufs(b) - kOffset) / 10.0);
+            sum += m_hist[b] * m_binLin[b];
             n   += m_hist[b];
         }
         if (n == 0) { m_int = kSilence; return; }
@@ -246,6 +258,7 @@ private:
     int        m_subLen = 4800, m_subN = 0;
     double     m_acc[2] = {0, 0};
     double     m_sub[kShortSubs][2] = {};
+    double     m_binLin[kBins] = {};
     int        m_head = 0, m_filled = 0;
     int        m_hist[kBins] = {};
     int        m_sinceReset = 0;

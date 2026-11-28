@@ -7,6 +7,7 @@
 #include "../common/eqprofile.h"
 
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QCoreApplication>
 #include <QComboBox>
 #include <QDir>
@@ -472,61 +473,101 @@ void EqCurve::paintEvent(QPaintEvent*)
 
     const float sr = m_shm->samplerate.load();
     const bool on = m_eq->on.load() != 0;
+    const float preamp = m_eq->preamp_db.load();
+    const QRectF r = plotRect();
 
-    // Design first: the range the frame spans is chosen to fit what is about to
-    // be drawn on it.
-    Biquad band[kEqBands];
     bool live[kEqBands];
+    int  type[kEqBands];
+    float freq[kEqBands], q[kEqBands], gain[kEqBands];
+    bool eqChanged = !m_cacheValid || sr != m_cSr || preamp != m_cPreamp;
     for (int k = 0; k < kEqBands; ++k) {
         live[k] = m_eq->band_on[k].load() != 0;
-        design_band(band[k], m_eq->type[k].load(), sr,
-                    m_eq->freq[k].load(), m_eq->q[k].load(), m_eq->gain[k].load());
-    }
-    const double preamp = m_eq->preamp_db.load();
-
-    // Not while a handle is being dragged: the drag reads its gain back off the
-    // pointer's y, so a range moving underneath it would fight the gesture.
-    if (m_drag < 0) {
-        // Only the bands that carry a gain of their own are fitted. A high-pass
-        // skirt has no bottom, and a frame stretched to hold one squeezes every
-        // peak and shelf in the block into a sliver: fitting the Telephone
-        // preset's roll-offs asks for +/-48 to show 4 dB of boost. A roll-off
-        // is allowed to leave the picture, as it does in every other EQ.
-        double peak = std::fabs(preamp);
-        bool skirt = false;
-        for (int i = 0; i <= 96; ++i) {
-            const double f = kFLo * std::pow(kFHi / kFLo, i / 96.0);
-            double db = preamp;
-            for (int k = 0; k < kEqBands; ++k)
-                if (live[k] && eq_type_uses_gain(m_eq->type[k].load()))
-                    db += band[k].magnitude_db(sr, float(f));
-            peak = std::max(peak, std::fabs(db));
+        type[k] = m_eq->type[k].load();
+        freq[k] = m_eq->freq[k].load();
+        q[k]    = m_eq->q[k].load();
+        gain[k] = m_eq->gain[k].load();
+        if (live[k] != m_cLive[k] || type[k] != m_cType[k] || freq[k] != m_cFreq[k]
+            || q[k] != m_cQ[k] || gain[k] != m_cGain[k]) {
+            eqChanged = true;
         }
-        // Each band's own trace is drawn too, and a shelf's extreme lies off the
-        // end of the sweep rather than on it.
+    }
+
+    if (eqChanged) {
         for (int k = 0; k < kEqBands; ++k) {
-            if (!live[k]) continue;
-            if (eq_type_uses_gain(m_eq->type[k].load()))
-                peak = std::max(peak, std::fabs(preamp + m_eq->gain[k].load()));
-            else skirt = true;
+            design_band(m_cBand[k], type[k], sr, freq[k], q[k], gain[k]);
+            m_cLive[k] = live[k];
+            m_cType[k] = type[k];
+            m_cFreq[k] = freq[k];
+            m_cQ[k]    = q[k];
+            m_cGain[k] = gain[k];
         }
-        // A roll-off still needs enough frame to be read as a roll-off.
-        if (skirt) peak = std::max(peak, 16.0);
+        m_cSr = sr;
+        m_cPreamp = preamp;
 
-        // Grow at once, shrink only with margin. A frame that flips between two
-        // steps as a band is nudged is worse than one a step too big.
-        auto fit = [&](double margin) {
-            for (int i = 0; i < kDbStepN; ++i)
-                if (kDbSteps[i] >= peak + margin) return kDbSteps[i];
-            return kDbSteps[kDbStepN - 1];
-        };
-        const double want = fit(2.0);
-        if (want > m_range)      m_range = want;
-        else if (want < m_range) m_range = std::min(m_range, fit(4.0));
+        // Not while a handle is being dragged: the drag reads its gain back off the
+        // pointer's y, so a range moving underneath it would fight the gesture.
+        if (m_drag < 0) {
+            double peak = std::fabs(double(preamp));
+            bool skirt = false;
+            for (int i = 0; i <= 96; ++i) {
+                const double f = kFLo * std::pow(kFHi / kFLo, i / 96.0);
+                double db = preamp;
+                for (int k = 0; k < kEqBands; ++k)
+                    if (live[k] && eq_type_uses_gain(type[k]))
+                        db += m_cBand[k].magnitude_db(sr, float(f));
+                peak = std::max(peak, std::fabs(db));
+            }
+            for (int k = 0; k < kEqBands; ++k) {
+                if (!live[k]) continue;
+                if (eq_type_uses_gain(type[k]))
+                    peak = std::max(peak, std::fabs(double(preamp) + gain[k]));
+                else skirt = true;
+            }
+            if (skirt) peak = std::max(peak, 16.0);
+
+            auto fit = [&](double margin) {
+                for (int i = 0; i < kDbStepN; ++i)
+                    if (kDbSteps[i] >= peak + margin) return kDbSteps[i];
+                return kDbSteps[kDbStepN - 1];
+            };
+            const double want = fit(2.0);
+            if (want > m_range)      m_range = want;
+            else if (want < m_range) m_range = std::min(m_range, fit(4.0));
+        }
     }
-    fanHandles();
 
-    const QRectF r = plotRect();
+    const bool geomChanged = eqChanged || r != m_cPlot || m_range != m_cRange;
+    if (geomChanged) {
+        fanHandles();
+        const int steps = std::max(2, int(r.width()));
+        auto sweep = [&](int only) {
+            QPainterPath path;
+            for (int i = 0; i <= steps; ++i) {
+                const double f = freqForX(r.left() + r.width() * i / steps);
+                double db = preamp;
+                if (only < 0) {
+                    for (int k = 0; k < kEqBands; ++k)
+                        if (live[k]) db += m_cBand[k].magnitude_db(sr, float(f));
+                } else {
+                    db += m_cBand[only].magnitude_db(sr, float(f));
+                }
+                const QPointF pt(r.left() + r.width() * i / steps, yForDb(db));
+                if (i == 0) path.moveTo(pt); else path.lineTo(pt);
+            }
+            return path;
+        };
+        for (int k = 0; k < kEqBands; ++k) {
+            if (!live[k] || (eq_type_uses_gain(type[k]) && std::fabs(gain[k]) < 0.05f))
+                m_cBandPath[k] = QPainterPath();
+            else
+                m_cBandPath[k] = sweep(k);
+        }
+        m_cSumPath = sweep(-1);
+        m_cPlot = r;
+        m_cRange = m_range;
+        m_cacheValid = true;
+    }
+
     p.setPen(Qt::NoPen);
     p.setBrush(t.well);
     p.drawRoundedRect(r, bbui::radWell(), bbui::radWell());
@@ -563,10 +604,7 @@ void EqCurve::paintEvent(QPaintEvent*)
                        Qt::AlignLeft | Qt::AlignVCenter, QString::number(int(dbfs)));
         p.setPen(QPen(axis, 1.0));
     }
-    // Labelled on the majors, plus the two ends of the axis. The end labels sit
-    // on the frame, so centring them on the tick would run half of each off the
-    // widget - and on the right, straight through the level scale, where "20k"
-    // and "-90" printed on top of each other.
+    // Labelled on the majors, plus the two ends of the axis.
     const double xmax = m_spec == kSpecNone ? card.right() : r.right();
     for (double f : { 20.0, 100.0, 1000.0, 10000.0, 20000.0 }) {
         QRectF box(xForFreq(f) - bbui::px(24), r.bottom() + bbui::px(2),
@@ -577,42 +615,19 @@ void EqCurve::paintEvent(QPaintEvent*)
         p.drawText(box, flags, fmtHz(f));
     }
 
-    // Per-band responses, faint, then the sum on top.
-    const int steps = std::max(2, int(r.width()));
-    auto sweep = [&](int only) {
-        QPainterPath path;
-        for (int i = 0; i <= steps; ++i) {
-            const double f = freqForX(r.left() + r.width() * i / steps);
-            double db = only < 0 ? preamp : 0.0;
-            if (only < 0) {
-                for (int k = 0; k < kEqBands; ++k)
-                    if (live[k]) db += band[k].magnitude_db(sr, float(f));
-            } else {
-                db = preamp + band[only].magnitude_db(sr, float(f));
-            }
-            const QPointF pt(r.left() + r.width() * i / steps, yForDb(db));
-            if (i == 0) path.moveTo(pt); else path.lineTo(pt);
-        }
-        return path;
-    };
-
+    // Per-band responses, faint, then the sum on top (using cached paths).
     p.save();
     p.setClipRect(r.adjusted(-1, -1, 1, 1));
-    // drawPath strokes AND fills, and the brush is still the plot ground from
-    // the fillRect above: an unset brush here paints an opaque wedge under
-    // every sweep and rubs out the spectrum behind it.
     p.setBrush(Qt::NoBrush);
     QColor faint = t.accent;
     faint.setAlpha(on ? 70 : 40);
     for (int k = 0; k < kEqBands; ++k) {
-        if (!live[k]) continue;
-        const int type = m_eq->type[k].load();
-        if (eq_type_uses_gain(type) && std::fabs(m_eq->gain[k].load()) < 0.05f) continue;
+        if (m_cBandPath[k].isEmpty()) continue;
         p.setPen(QPen(k == m_sel ? t.solo : faint, k == m_sel ? 1.4 : 1.0));
-        p.drawPath(sweep(k));
+        p.drawPath(m_cBandPath[k]);
     }
     p.setPen(QPen(on ? t.accent : dimOn(t, t.well), 2.0));
-    p.drawPath(sweep(-1));
+    p.drawPath(m_cSumPath);
     p.restore();
 
     // Handles. Drawn in reverse pick order - hovered second last, selected last
@@ -1378,10 +1393,28 @@ void EqEditorDialog::exportProfile()
 void EqEditorDialog::openAutoEq()
 {
     if (m_bus < 0) return;
-    snapshot(-6);
+    const EqSnapshot before = eq_snapshot(*m_eq);
     AutoEqDialog dlg(m_shm, m_bus, this);
     dlg.exec();
+    const EqSnapshot after = eq_snapshot(*m_eq);
+    auto changed = [&] {
+        if (before.on != after.on || before.preamp != after.preamp) return true;
+        for (int k = 0; k < kEqBands; ++k) {
+            if (before.band_on[k] != after.band_on[k] || before.type[k] != after.type[k]
+                || before.freq[k] != after.freq[k] || before.gain[k] != after.gain[k]
+                || before.q[k] != after.q[k])
+                return true;
+        }
+        return false;
+    };
     pullFromShm();
+    if (!dlg.applied().isEmpty() || changed()) {
+        m_undo.push_back(before);
+        if (m_undo.size() > 64) m_undo.removeFirst();
+        m_lastTag = -2;
+        m_since.invalidate();
+        m_undoBtn->setEnabled(true);
+    }
     if (!dlg.applied().isEmpty()) {
         buildProfileCombo("user:" + dlg.applied());
         m_note.say(QString("applied \"%1\"").arg(dlg.applied()));
@@ -1476,10 +1509,19 @@ AutoEqDialog::AutoEqDialog(Shared* shm, int bus, QWidget* parent)
     btns->insertWidget(0, m_status, 1);
     root->addLayout(btns);
 
+    m_filterTimer = new QTimer(this);
+    m_filterTimer->setSingleShot(true);
+    connect(m_filterTimer, &QTimer::timeout, this, &AutoEqDialog::applyFilter);
+
     connect(close,    &QPushButton::clicked, this, &QDialog::accept);
     connect(m_apply,  &QPushButton::clicked, this, &AutoEqDialog::applySelected);
     connect(m_refresh, &QPushButton::clicked, this, &AutoEqDialog::refreshIndex);
-    connect(m_search, &QLineEdit::textChanged, this, &AutoEqDialog::applyFilter);
+    connect(m_search, &QLineEdit::textChanged, this, [this] { m_filterTimer->start(60); });
+    connect(this, &QDialog::finished, this, [this] {
+        m_closing = true;
+        if (m_filterTimer) m_filterTimer->stop();
+        if (m_reply) m_reply->abort();
+    });
     connect(m_list, &QListWidget::currentRowChanged, this, [this](int r) {
         m_apply->setEnabled(r >= 0 && m_list->item(r)->data(Qt::UserRole).isValid());
     });
@@ -1499,6 +1541,22 @@ AutoEqDialog::AutoEqDialog(Shared* shm, int bus, QWidget* parent)
         applyFilter();
     }
     m_search->setFocus();
+}
+
+void AutoEqDialog::closeEvent(QCloseEvent* e)
+{
+    m_closing = true;
+    if (m_filterTimer) m_filterTimer->stop();
+    if (m_reply) m_reply->abort();
+    QDialog::closeEvent(e);
+}
+
+void AutoEqDialog::reject()
+{
+    m_closing = true;
+    if (m_filterTimer) m_filterTimer->stop();
+    if (m_reply) m_reply->abort();
+    QDialog::reject();
 }
 
 void AutoEqDialog::setStatus(const QString& text, bool busy)
@@ -1540,7 +1598,9 @@ QByteArray AutoEqDialog::fetch(const QUrl& url, const QString& what)
     QNetworkReply* reply = m_reply;
     m_reply = nullptr;                      // Cancel has nothing left to abort
     QByteArray body;
-    if (!reply->isFinished()) {
+    if (m_closing) {
+        if (!reply->isFinished()) reply->abort();
+    } else if (!reply->isFinished()) {
         reply->abort();
         setStatus("Timed out fetching " + what + " - check the network and try again.");
     } else if (reply->error() == QNetworkReply::OperationCanceledError) {
@@ -1590,6 +1650,7 @@ bool AutoEqDialog::loadIndex(QString* err)
         const int onAt = tail.lastIndexOf(" on ");
         if (onAt > 0) { e.source = tail.left(onAt); e.rig = tail.mid(onAt + 4); }
         else          { e.source = tail; }
+        e.searchHay = e.name + " " + e.source + " " + e.rig;
         m_all.push_back(e);
     }
     f.close();
@@ -1642,6 +1703,7 @@ static bool wordMatches(const QString& hay, const QString& word)
 void AutoEqDialog::applyFilter()
 {
     const QStringList words = m_search->text().simplified().split(' ', Qt::SkipEmptyParts);
+    m_list->setUpdatesEnabled(false);
     m_list->clear();
 
     // Showing nine thousand rows helps nobody and makes the list crawl; the
@@ -1649,10 +1711,9 @@ void AutoEqDialog::applyFilter()
     const int kMaxRows = 400;
     int shown = 0, matched = 0;
     for (const Entry& e : m_all) {
-        const QString hay = e.name + " " + e.source + " " + e.rig;
         bool ok = true;
         for (const QString& w : words)
-            if (!wordMatches(hay, w)) { ok = false; break; }
+            if (!wordMatches(e.searchHay, w)) { ok = false; break; }
         if (!ok) continue;
         ++matched;
         if (shown >= kMaxRows) continue;
@@ -1670,6 +1731,7 @@ void AutoEqDialog::applyFilter()
         more->setFlags(Qt::NoItemFlags);
         m_list->addItem(more);
     }
+    m_list->setUpdatesEnabled(true);
     if (m_all.isEmpty())      setStatus("No headphone list yet - press \"Update list\".");
     else if (matched == 0)    setStatus("Nothing matches that.");
     else                      setStatus(QString("%1 of %2 headphones").arg(matched).arg(m_all.size()));
@@ -1693,7 +1755,7 @@ void AutoEqDialog::applySelected()
     const QUrl url(QString(kAutoEqBase) + path + "/" + file);
 
     const QByteArray body = fetch(url, name);
-    if (body.isEmpty()) return;
+    if (m_closing || body.isEmpty()) return;
 
     EqProfile prof = eq_parse_apo(body.toStdString());
     if (prof.bands.empty()) {

@@ -123,6 +123,33 @@ int main()
     near(lin_to_db(db_to_lin(-23.7f)), -23.7, 1e-3, "round trip");
     near(db_to_lin(-200.0f), 0.0, 1e-12, "below floor -> hard zero");
 
+    std::printf("\n[NaN / Inf safety]\n");
+    {
+        const float nanv = std::nanf("");
+        const float infv = INFINITY;
+        chk(clampf(nanv, -5.0f, 5.0f) == -5.0f, "clampf(NaN) -> lo", clampf(nanv, -5.0f, 5.0f), -5.0, 0);
+        chk(clampf(infv, -5.0f, 5.0f) == 5.0f,  "clampf(+Inf) -> hi", clampf(infv, -5.0f, 5.0f), 5.0, 0);
+        chk(clampf(-infv, -5.0f, 5.0f) == -5.0f, "clampf(-Inf) -> lo", clampf(-infv, -5.0f, 5.0f), -5.0, 0);
+        near(db_to_lin(nanv), 0.0, 0.0, "db_to_lin(NaN) -> 0");
+        near(lin_to_db(nanv), -180.0, 0.0, "lin_to_db(NaN) -> -180");
+
+        Biquad b;
+        b.set_peaking(sr, 1000.0f, 1.0f, 6.0f);
+        const float ybad = b.process(nanv);
+        const float yrec = b.process(0.5f);
+        chk(std::isfinite(ybad) && std::isfinite(yrec), "Biquad recovers from NaN sample", yrec, 0.5, 1.0);
+        b.set_notch(sr, 1000.0f, 4.0f);
+        chk(std::isfinite(b.magnitude_db(sr, 1000.0f)), "notch magnitude_db is finite at exact null",
+            b.magnitude_db(sr, 1000.0f), -180.0, 200.0);
+
+        SmoothGain sg; sg.configure(sr, 10.0f); sg.set_target(nanv);
+        chk(std::isfinite(sg.next()), "SmoothGain ignores NaN target", sg.current, 0.0, 0.1);
+        Gate gt; gt.configure(sr); gt.set_knob(5.0f);
+        chk(std::isfinite(gt.process(nanv)), "Gate guards NaN sample", gt.gain, 1.0, 1.0);
+        Compressor cp; cp.configure(sr); cp.set_knob(5.0f);
+        chk(std::isfinite(cp.process(nanv)), "Compressor guards NaN sample", cp.gr_db, 0.0, 30.0);
+    }
+
     std::printf("\n%s (%d failure%s)\n\n", fails ? "FAILED" : "ALL PASSED", fails, fails == 1 ? "" : "s");
     return fails ? 1 : 0;
 }

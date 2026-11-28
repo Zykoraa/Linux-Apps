@@ -96,17 +96,39 @@ inline int eq_type_from_tag(const std::string& tag)
 // vary: a low-pass carries no Gain, and the first-order shelves spell their
 // type as two tokens ("LS 6dB").
 // ---------------------------------------------------------------------------
-inline EqProfile eq_parse_apo(const std::string& text)
+inline EqProfile eq_parse_apo(const std::string& text, bool* saw_preamp = nullptr)
 {
     EqProfile prof;
+    if (saw_preamp) *saw_preamp = false;
+    auto ends_with_ci = [](const std::string& s, const char* suf) {
+        const size_t sl = std::strlen(suf);
+        if (s.size() < sl) return false;
+        const size_t off = s.size() - sl;
+        for (size_t i = 0; i < sl; ++i)
+            if (std::tolower((unsigned char)s[off + i]) != std::tolower((unsigned char)suf[i]))
+                return false;
+        return true;
+    };
+    auto eq_ci = [](const std::string& a, const char* b) {
+        const size_t bl = std::strlen(b);
+        if (a.size() != bl) return false;
+        for (size_t i = 0; i < bl; ++i)
+            if (std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)b[i]))
+                return false;
+        return true;
+    };
     size_t pos = 0;
     while (pos <= text.size()) {
         size_t nl = text.find('\n', pos);
         if (nl == std::string::npos) nl = text.size();
         std::string line = text.substr(pos, nl - pos);
         pos = nl + 1;
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        if (line.empty() || line[0] == '#') continue;
+        // Strip inline and full-line comments before tokenizing.
+        if (const size_t hash = line.find('#'); hash != std::string::npos)
+            line.resize(hash);
+        while (!line.empty() && (line.back() == '\r' || std::isspace((unsigned char)line.back())))
+            line.pop_back();
+        if (line.empty()) continue;
 
         // Split on whitespace and on the colon that ends "Preamp"/"Filter N".
         std::vector<std::string> tok;
@@ -123,7 +145,11 @@ inline EqProfile eq_parse_apo(const std::string& text)
         for (char c : tok[0]) head += (char)std::toupper((unsigned char)c);
 
         if (head == "PREAMP") {
-            if (tok.size() >= 2) prof.preamp = (float)atof(tok[1].c_str());
+            if (tok.size() >= 2) {
+                const float pa = (float)atof(tok[1].c_str());
+                if (std::isfinite(pa)) prof.preamp = pa;
+                if (saw_preamp) *saw_preamp = true;
+            }
             continue;
         }
         if (head != "FILTER") continue;
@@ -146,8 +172,7 @@ inline EqProfile eq_parse_apo(const std::string& text)
         // the Q, since those spellings never carry an explicit Q.
         if (i < tok.size() && tok[i].size() >= 3
             && std::isdigit((unsigned char)tok[i][0])
-            && tok[i].find("dB") != std::string::npos
-            && tok[i].find("dB") == tok[i].size() - 2) {
+            && ends_with_ci(tok[i], "db")) {
             b.q = atoi(tok[i].c_str()) <= 6 ? 0.5f : 0.707f;
             ++i;
         }
@@ -156,13 +181,19 @@ inline EqProfile eq_parse_apo(const std::string& text)
         for (; i < tok.size(); ++i) {
             std::string k;
             for (char c : tok[i]) k += (char)std::toupper((unsigned char)c);
-            if (k == "FC" && i + 1 < tok.size())        b.freq = (float)atof(tok[++i].c_str());
-            else if (k == "GAIN" && i + 1 < tok.size()) b.gain = (float)atof(tok[++i].c_str());
-            else if (k == "Q" && i + 1 < tok.size())  { b.q = (float)atof(tok[++i].c_str()); have_q = true; }
-            else if (k == "BW" && i + 2 < tok.size() && tok[i + 1] == "Oct") {
+            if (k == "FC" && i + 1 < tok.size()) {
+                const float v = (float)atof(tok[++i].c_str());
+                if (std::isfinite(v)) b.freq = v;
+            } else if (k == "GAIN" && i + 1 < tok.size()) {
+                const float v = (float)atof(tok[++i].c_str());
+                if (std::isfinite(v)) b.gain = v;
+            } else if (k == "Q" && i + 1 < tok.size()) {
+                const float v = (float)atof(tok[++i].c_str());
+                if (std::isfinite(v) && v > 0.0f) { b.q = v; have_q = true; }
+            } else if (k == "BW" && i + 2 < tok.size() && eq_ci(tok[i + 1], "oct")) {
                 // Bandwidth in octaves, the other way Equalizer APO spells width.
                 const double bw = atof(tok[i + 2].c_str());
-                if (bw > 0.01) {
+                if (std::isfinite(bw) && bw > 0.01) {
                     const double t = std::pow(2.0, bw);
                     b.q = (float)(std::sqrt(t) / (t - 1.0));
                     have_q = true;
@@ -171,7 +202,8 @@ inline EqProfile eq_parse_apo(const std::string& text)
             }
         }
         if (!have_q && b.q <= 0.0f) b.q = 0.707f;
-        if (b.freq <= 0.0f) continue;
+        if (!(b.freq > 0.0f) || !std::isfinite(b.freq) ||
+            !std::isfinite(b.gain) || !std::isfinite(b.q)) continue;
         prof.bands.push_back(b);
     }
     return prof;
@@ -246,8 +278,9 @@ inline std::vector<EqBand> eq_fit_bands(const std::vector<EqBand>& in)
     std::vector<int> idx(in.size());
     for (size_t i = 0; i < in.size(); ++i) idx[i] = (int)i;
     std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) {
-        const bool wa = !eq_type_uses_gain(in[a].type), wb = !eq_type_uses_gain(in[b].type);
-        if (wa != wb) return wa;
+        if (in[a].on != in[b].on) return in[a].on;
+        const bool sa = (in[a].type != kEqPeak), sb = (in[b].type != kEqPeak);
+        if (sa != sb) return sa;
         return std::fabs(in[a].gain) > std::fabs(in[b].gain);
     });
     idx.resize(kEqBands);
@@ -345,12 +378,7 @@ inline std::string eq_profile_dir() { return preset_dir() + "/eq"; }
 
 inline bool eq_write_file(const EqProfile& prof, const char* path)
 {
-    FILE* f = fopen(path, "w");
-    if (!f) return false;
-    const std::string text = eq_format_apo(prof);
-    const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
-    fclose(f);
-    return ok;
+    return write_file_atomic(path, eq_format_apo(prof));
 }
 
 inline bool eq_read_file(EqProfile& prof, const char* path)
@@ -362,8 +390,9 @@ inline bool eq_read_file(EqProfile& prof, const char* path)
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
     fclose(f);
-    prof = eq_parse_apo(text);
-    return !prof.bands.empty() || prof.preamp != 0.0f;
+    bool saw_preamp = false;
+    prof = eq_parse_apo(text, &saw_preamp);
+    return !prof.bands.empty() || saw_preamp;
 }
 
 // ---------------------------------------------------------------------------

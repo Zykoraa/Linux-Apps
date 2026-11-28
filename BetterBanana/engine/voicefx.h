@@ -235,13 +235,18 @@ struct PitchShifter {
         // sample in two thousand is far below what the alignment needs.
         if (std::fabs(pending - len) < 0.5f) { coherent = pending_coherent; return; }
         const float nlo = pending * 0.5f, nhi = pending * 1.5f;
-        if (phase >= nlo && phase < nhi) { len = pending; coherent = pending_coherent; }
+        const float nzone = kPitchXfade * pending;
+        if (phase >= nlo + nzone && phase <= nhi - nzone) {
+            len = pending;
+            coherent = pending_coherent;
+        }
     }
 
     inline float tap(float delay) const
     {
-        float p = float(wr) - delay;
-        while (p < 0.0f) p += float(kPitchBuf);
+        if (!std::isfinite(delay)) return 0.0f;
+        float p = std::fmod(float(wr) - delay, float(kPitchBuf));
+        if (p < 0.0f) p += float(kPitchBuf);
         const int i0 = int(p) % kPitchBuf;
         const int i1 = (i0 + 1) % kPitchBuf;
         const float f = p - std::floor(p);
@@ -368,22 +373,29 @@ struct Chorus {
 
     void configure(float sr, float depth_ms, float hz, float m)
     {
+        const float s = (sr > 0.0f && std::isfinite(sr)) ? sr : 48000.0f;
+        const bool was = active;
+        depth_ms = clampf(depth_ms, 0.0f, 12.0f);
+        m = clampf(m, 0.0f, 1.0f);
         active = depth_ms > 0.01f && m > 0.001f;
-        base  = 0.015f * sr;                                  // 15 ms centre
-        depth = clampf(depth_ms, 0.0f, 12.0f) * 0.001f * sr;
-        inc   = 2.0f * kPi * clampf(hz, 0.01f, 8.0f) / sr;
-        mix   = clampf(m, 0.0f, 1.0f);
+        if (active && !was) reset();
+        base  = std::min(0.015f * s, float(kChorusBuf) * 0.45f);
+        depth = std::min(depth_ms * 0.001f * s, float(kChorusBuf) * 0.45f);
+        inc   = 2.0f * kPi * clampf(hz, 0.01f, 8.0f) / s;
+        mix   = m;
     }
     inline float process(float x)
     {
+        if (!std::isfinite(x)) x = 0.0f;
         buf[wr] = x;
         wr = (wr + 1) % kChorusBuf;
         if (!active) return x;
         phase += inc;
         if (phase > 2.0f * kPi) phase -= 2.0f * kPi;
         const float d = base + depth * std::sin(phase);
-        float p = float(wr) - d;
-        while (p < 0.0f) p += float(kChorusBuf);
+        if (!std::isfinite(d)) return x;
+        float p = std::fmod(float(wr) - d, float(kChorusBuf));
+        if (p < 0.0f) p += float(kChorusBuf);
         const int i0 = int(p) % kChorusBuf;
         const int i1 = (i0 + 1) % kChorusBuf;
         const float f = p - std::floor(p);
@@ -398,21 +410,28 @@ constexpr int kEchoBuf = 48000;         // 1 s at 48 kHz
 
 struct Echo {
     float buf[kEchoBuf] = {};
-    int   wr = 0, delay = 0;
+    int   wr = 0, delay = 1;
     float fb = 0.0f, mix = 0.0f;
     bool  active = false;
 
     void configure(float sr, float ms, float feedback, float m)
     {
+        const float s = (sr > 0.0f && std::isfinite(sr)) ? sr : 48000.0f;
+        const bool was = active;
+        ms = clampf(ms, 0.0f, 1000.0f);
+        m = clampf(m, 0.0f, 1.0f);
         active = ms > 1.0f && m > 0.001f;
-        delay = (int)clampf(ms * 0.001f * sr, 1.0f, float(kEchoBuf - 1));
+        if (active && !was) reset();
+        delay = (int)clampf(ms * 0.001f * s, 1.0f, float(kEchoBuf - 1));
         fb  = clampf(feedback, 0.0f, 0.95f);
-        mix = clampf(m, 0.0f, 1.0f);
+        mix = m;
     }
     inline float process(float x)
     {
+        if (!std::isfinite(x)) x = 0.0f;
         if (!active) return x;
-        int rd = wr - delay;
+        const int dly = (delay >= 1 && delay < kEchoBuf) ? delay : 1;
+        int rd = wr - dly;
         if (rd < 0) rd += kEchoBuf;
         const float d = buf[rd];
         buf[wr] = x + d * fb;
@@ -454,15 +473,28 @@ struct Reverb {
         // Freeverb's tunings, quoted at 44.1 kHz and scaled to whatever we run at.
         static const int kComb[kRvCombs] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
         static const int kAp[kRvAps]     = { 556, 441, 341, 225 };
-        const float k = sr / 44100.0f;
+        const float k = ((sr > 0.0f && std::isfinite(sr)) ? sr : 48000.0f) / 44100.0f;
         for (int i = 0; i < kRvCombs; ++i) {
-            comb_len[i] = std::min(int(kComb[i] * k) + spread, kRvMaxComb - 1);
+            comb_len[i] = std::clamp(int(kComb[i] * k) + spread, 1, kRvMaxComb - 1);
             comb_i[i] = 0;
             store[i] = 0.0f;
             for (int j = 0; j < kRvMaxComb; ++j) comb[i][j] = 0.0f;
         }
         for (int i = 0; i < kRvAps; ++i) {
-            ap_len[i] = std::min(int(kAp[i] * k) + spread, kRvMaxAp - 1);
+            ap_len[i] = std::clamp(int(kAp[i] * k) + spread, 1, kRvMaxAp - 1);
+            ap_i[i] = 0;
+            for (int j = 0; j < kRvMaxAp; ++j) ap[i][j] = 0.0f;
+        }
+    }
+
+    void reset()
+    {
+        for (int i = 0; i < kRvCombs; ++i) {
+            comb_i[i] = 0;
+            store[i] = 0.0f;
+            for (int j = 0; j < kRvMaxComb; ++j) comb[i][j] = 0.0f;
+        }
+        for (int i = 0; i < kRvAps; ++i) {
             ap_i[i] = 0;
             for (int j = 0; j < kRvMaxAp; ++j) ap[i][j] = 0.0f;
         }
@@ -470,11 +502,14 @@ struct Reverb {
 
     void set(float size, float damp, float m)
     {
+        const bool was = active;
+        m = clampf(m, 0.0f, 1.0f);
         active = m > 0.001f;
+        if (active && !was) reset();
         feedback = 0.70f + clampf(size, 0.0f, 1.0f) * 0.28f;   // 0.70 .. 0.98
         damp1 = clampf(damp, 0.0f, 1.0f) * 0.4f;
         damp2 = 1.0f - damp1;
-        mix = clampf(m, 0.0f, 1.0f);
+        mix = m;
     }
 
     inline float process(float x)
@@ -535,6 +570,7 @@ struct VoiceFxChain {
 
     float c_pitch = 1e9f, c_fmt = 1e9f, c_drive = -1.0f;
     int   c_fmt_on = -1;
+    bool  c_tune_on = false;
     float c_rhz = -1.0f, c_rmix = -1.0f;
     int   c_bits = -1, c_down = -1;
     float c_ems = -1.0f, c_efb = -1.0f, c_emix = -1.0f;
@@ -544,6 +580,7 @@ struct VoiceFxChain {
 
     void configure(float sr)
     {
+        sr = (sr > 0.0f && std::isfinite(sr)) ? sr : 48000.0f;
         for (int c = 0; c < kChan; ++c) {
             out[c].configure(sr, 15.0f);
             out[c].snap(1.0f);
@@ -556,42 +593,73 @@ struct VoiceFxChain {
         period.reset();
     }
 
+    void reset_state()
+    {
+        for (int c = 0; c < kChan; ++c) {
+            pitch[c].reset();
+            if (formant[c].ready) formant[c].reset();
+            ring[c].reset();
+            crush[c].reset();
+            chorus[c].reset();
+            echo[c].reset();
+            reverb[c].reset();
+        }
+        period.reset();
+        last_period = -1.0f;
+        tune_corr = 0.0f;
+        tune_target = 0.0f;
+    }
+
     void update(const VoiceFx& p, float sr)
     {
-        const float st   = p.pitch.load(std::memory_order_relaxed);
-        const float fst  = p.formant.load(std::memory_order_relaxed);
-        const int   fon  = p.formant_on.load(std::memory_order_relaxed);
-        const float dr   = p.drive.load(std::memory_order_relaxed);
-        const float rhz  = p.ring_hz.load(std::memory_order_relaxed);
-        const float rmix = p.ring_mix.load(std::memory_order_relaxed);
-        const int   bits = p.bits.load(std::memory_order_relaxed);
-        const int   down = p.downsample.load(std::memory_order_relaxed);
-        const float ems  = p.echo_ms.load(std::memory_order_relaxed);
-        const float efb  = p.echo_fb.load(std::memory_order_relaxed);
-        const float emix = p.echo_mix.load(std::memory_order_relaxed);
-        const float cms  = p.chorus_ms.load(std::memory_order_relaxed);
-        const float chz  = p.chorus_hz.load(std::memory_order_relaxed);
-        const float cmix = p.chorus_mix.load(std::memory_order_relaxed);
-        const float rsz  = p.reverb_size.load(std::memory_order_relaxed);
-        const float rdp  = p.reverb_damp.load(std::memory_order_relaxed);
-        const float rmx  = p.reverb_mix.load(std::memory_order_relaxed);
+        sr = (sr > 0.0f && std::isfinite(sr)) ? sr : 48000.0f;
+        auto finite_or = [](float v, float lo, float hi, float dflt) {
+            if (!std::isfinite(v)) return dflt;
+            return v < lo ? lo : (v > hi ? hi : v);
+        };
+        const float st   = finite_or(p.pitch.load(std::memory_order_relaxed), -12.0f, 12.0f, 0.0f);
+        const float fst  = finite_or(p.formant.load(std::memory_order_relaxed), -12.0f, 12.0f, 0.0f);
+        const int   fon  = p.formant_on.load(std::memory_order_relaxed) ? 1 : 0;
+        const float dr   = finite_or(p.drive.load(std::memory_order_relaxed), 0.0f, 10.0f, 0.0f);
+        const float rhz  = finite_or(p.ring_hz.load(std::memory_order_relaxed), 0.0f, 2000.0f, 0.0f);
+        const float rmix = finite_or(p.ring_mix.load(std::memory_order_relaxed), 0.0f, 1.0f, 0.0f);
+        const int   rbits = p.bits.load(std::memory_order_relaxed);
+        const int   bits = rbits <= 0 ? 0 : std::clamp(rbits, 2, 15);
+        const int   down = std::clamp(p.downsample.load(std::memory_order_relaxed), 1, 64);
+        const float ems  = finite_or(p.echo_ms.load(std::memory_order_relaxed), 0.0f, 1000.0f, 0.0f);
+        const float efb  = finite_or(p.echo_fb.load(std::memory_order_relaxed), 0.0f, 0.95f, 0.0f);
+        const float emix = finite_or(p.echo_mix.load(std::memory_order_relaxed), 0.0f, 1.0f, 0.0f);
+        const float cms  = finite_or(p.chorus_ms.load(std::memory_order_relaxed), 0.0f, 12.0f, 0.0f);
+        const float chz  = finite_or(p.chorus_hz.load(std::memory_order_relaxed), 0.0f, 8.0f, 0.0f);
+        const float cmix = finite_or(p.chorus_mix.load(std::memory_order_relaxed), 0.0f, 1.0f, 0.0f);
+        const float rsz  = finite_or(p.reverb_size.load(std::memory_order_relaxed), 0.0f, 1.0f, 0.5f);
+        const float rdp  = finite_or(p.reverb_damp.load(std::memory_order_relaxed), 0.0f, 1.0f, 0.5f);
+        const float rmx  = finite_or(p.reverb_mix.load(std::memory_order_relaxed), 0.0f, 1.0f, 0.0f);
+        const float gdb  = finite_or(p.gain_db.load(std::memory_order_relaxed), -24.0f, 24.0f, 0.0f);
 
         sr_hz = sr;
         base_st = st;
         tune_on = p.tune_on.load(std::memory_order_relaxed) != 0;
-        tune_key = p.tune_key.load(std::memory_order_relaxed);
-        tune_scale = p.tune_scale.load(std::memory_order_relaxed);
-        tune_amount = clampf(p.tune_amount.load(std::memory_order_relaxed), 0.0f, 1.0f);
+        tune_key = std::clamp(p.tune_key.load(std::memory_order_relaxed), 0, 11);
+        tune_scale = std::clamp(p.tune_scale.load(std::memory_order_relaxed), 0, 2);
+        tune_amount = finite_or(p.tune_amount.load(std::memory_order_relaxed), 0.0f, 1.0f, 1.0f);
         {
-            const float ms = p.tune_speed_ms.load(std::memory_order_relaxed);
+            const float ms = finite_or(p.tune_speed_ms.load(std::memory_order_relaxed), 0.0f, 400.0f, 40.0f);
             tune_coeff = ms < 1.0f ? 0.0f : std::exp(-1.0f / (ms * 0.001f * sr));
+        }
+
+        const bool tune_toggled = init && (tune_on != c_tune_on);
+        if (tune_toggled && !tune_on) {
+            tune_corr = 0.0f;
+            tune_target = 0.0f;
         }
 
         for (int c = 0; c < kChan; ++c) {
             // The stage has to keep running while correcting, even at a manual
             // shift of zero, or there would be nothing to correct with.
             pitch[c].set_active(std::fabs(st) > 0.01f || tune_on);
-            if (!init || st != c_pitch) pitch[c].set_semitones(st);
+            if (!init || st != c_pitch || (tune_toggled && !tune_on))
+                pitch[c].set_semitones(st);
             // The pitch stage has already moved the formants by its own ratio,
             // so this stage only has to make up the difference. That is what
             // lets the two controls read as absolutes: "pitch +6, formant +3"
@@ -610,13 +678,13 @@ struct VoiceFxChain {
                 chorus[c].configure(sr, cms, chz, cmix);
             if (!init || rsz != c_vsize || rdp != c_vdamp || rmx != c_vmix)
                 reverb[c].set(rsz, rdp, rmx);
-            out[c].set_target(db_to_lin(p.gain_db.load(std::memory_order_relaxed)));
+            out[c].set_target(db_to_lin(gdb));
         }
         if (!init || dr != c_drive) {
             drive_on = dr > 0.01f;
             drive_k = 1.0f + clampf(dr, 0.0f, 10.0f) * 1.5f;
         }
-        c_pitch = st; c_fmt = fst; c_fmt_on = fon; c_drive = dr;
+        c_pitch = st; c_fmt = fst; c_fmt_on = fon; c_tune_on = tune_on; c_drive = dr;
         c_rhz = rhz; c_rmix = rmix;
         c_bits = bits; c_down = down;
         c_ems = ems; c_efb = efb; c_emix = emix;
@@ -627,6 +695,7 @@ struct VoiceFxChain {
 
     inline float process(int c, float x)
     {
+        if (!std::isfinite(x)) x = 0.0f;
         // Track on the left channel only and share the answer: it is one voice,
         // and both shifters must splice at the same length to stay coherent.
         // Only worth tracking when the pitch stage is actually running; a rack
@@ -647,7 +716,7 @@ struct VoiceFxChain {
             }
             if (tune_on) {
                 tune_corr = tune_target + (tune_corr - tune_target) * tune_coeff;
-                const float r = std::pow(2.0f, (base_st + tune_corr) / 12.0f);
+                const float r = std::pow(2.0f, clampf(base_st + tune_corr, -24.0f, 24.0f) / 12.0f);
                 for (int i = 0; i < kChan; ++i) pitch[i].ratio = r;
             }
         }
@@ -661,7 +730,8 @@ struct VoiceFxChain {
         // Reverb last: it should be the room the finished voice is standing in,
         // not something the distortion then chews on.
         x = reverb[c].process(x);
-        return x * out[c].next();
+        const float y = x * out[c].next();
+        return std::isfinite(y) ? y : 0.0f;
     }
 };
 

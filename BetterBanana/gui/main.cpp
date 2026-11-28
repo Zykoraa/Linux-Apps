@@ -1,13 +1,15 @@
 #include "mainwindow.h"
+#include "knob.h"
 #include "metrics.h"
 #include "theme.h"
 
 #include <QAbstractScrollArea>
 #include <QAbstractSlider>
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QComboBox>
-#include <QElapsedTimer>
 #include <QEvent>
+#include <QEventLoop>
 #include <QIcon>
 #include <QMessageBox>
 #include <QProcess>
@@ -49,7 +51,10 @@ protected:
         if (qobject_cast<QScrollBar*>(w)) return false;
 
         const bool block = qobject_cast<QComboBox*>(w)
-                        || (qobject_cast<QAbstractSlider*>(w) && !w->hasFocus());
+                        || (qobject_cast<QAbstractSlider*>(w) && !w->hasFocus())
+                        || (qobject_cast<QAbstractSpinBox*>(w) && !w->hasFocus())
+                        || (qobject_cast<Knob*>(w) && !w->hasFocus())
+                        || (qobject_cast<Fader*>(w) && !w->hasFocus());
         if (!block) return false;
 
         // Hand it to the enclosing scroll area instead of dropping it, so the
@@ -93,14 +98,35 @@ static bool offerToStartEngine()
     box.exec();
     if (box.clickedButton() != start) return false;
 
-    QProcess::execute("systemctl", { "--user", "start", "betterbanana-engine" });
-    // Poll rather than sleep, so the dialog stays responsive.
-    QElapsedTimer t; t.start();
-    while (t.elapsed() < 4000) {
+    QEventLoop loop;
+    QProcess proc;
+    proc.start("systemctl", { "--user", "start", "betterbanana-engine" });
+
+    bool ready = false;
+    auto checkShm = [&]() {
         const int fd = shm_open(shm_name(), O_RDWR, 0600);
-        if (fd >= 0) { close(fd); return true; }
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-    }
+        if (fd >= 0) {
+            const bool valid = shm_validate_fd(fd, sizeof(Shared));
+            close(fd);
+            if (valid) {
+                ready = true;
+                loop.quit();
+            }
+        }
+    };
+
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, &loop, checkShm);
+    poll.start(100);
+
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start(4000);
+
+    checkShm();
+    if (!ready) loop.exec();
+    if (ready) return true;
     QMessageBox::critical(nullptr, "BetterBanana",
         "The engine did not start.\n\nTry it by hand to see why:\n"
         "    systemctl --user status betterbanana-engine\n"
@@ -141,6 +167,14 @@ int main(int argc, char** argv)
         fd = shm_open(shm_name(), O_RDWR, 0600);
         if (fd < 0) return 1;
     }
+    if (!shm_validate_fd(fd, sizeof(Shared))) {
+        close(fd);
+        QMessageBox::critical(nullptr, "BetterBanana",
+            "Cannot trust or validate the engine's shared state.\n\n"
+            "Restart the engine so it recreates the shared segment:\n"
+            "    systemctl --user restart betterbanana-engine");
+        return 1;
+    }
     void* m = mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (m == MAP_FAILED) {
@@ -152,6 +186,7 @@ int main(int argc, char** argv)
     }
     Shared* shm = static_cast<Shared*>(m);
     if (!shm_compatible(shm)) {
+        munmap(m, sizeof(Shared));
         QMessageBox::critical(nullptr, "BetterBanana",
             QString("The engine and this window are different versions.\n\n"
                     "This window speaks protocol v%1. Restart the engine so both "

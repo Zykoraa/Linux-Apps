@@ -2,6 +2,7 @@
 #include "color.h"
 #include "metrics.h"
 #include "theme.h"
+#include <QEvent>
 #include <QLinearGradient>
 #include <QMouseEvent>
 #include <QPainter>
@@ -122,20 +123,27 @@ void LevelMeter::setLevels(const float* linear, int n)
 
     for (int c = 0; c < n; ++c) {
         const float db = linear[c] <= 1e-7f ? kMinDb : 20.0f * std::log10(linear[c]);
-        if (std::fabs(db - m_db[c]) > 0.1f) dirty = true;
+        if ((db > kMinDb || m_db[c] > kMinDb) && std::fabs(db - m_db[c]) > 0.05f) dirty = true;
         m_db[c] = db;
 
-        if (db >= m_slow[c]) { m_slow[c] = db; }
-        else {
+        if (db >= m_slow[c]) {
+            if (db > m_slow[c] + 0.05f) dirty = true;
+            m_slow[c] = db;
+        } else {
             const float fell = m_slow[c] - float(kRelease * dt);
-            m_slow[c] = qMax(qMax(db, kMinDb), fell);
-            dirty = true;
+            const float next = qMax(qMax(db, kMinDb), fell);
+            if (next < m_slow[c] - 0.01f) dirty = true;
+            m_slow[c] = next;
         }
 
-        if (db >= m_hold[c]) { m_hold[c] = db; m_holdAt[c] = now; dirty = true; }
-        else if (now - m_holdAt[c] > qint64(kHoldMs)) {
-            m_hold[c] = qMax(kMinDb, m_hold[c] - float(kHoldFall * dt));
-            dirty = true;
+        if (db > kMinDb && db >= m_hold[c] - 0.05f) {
+            if (db > m_hold[c] + 0.05f) dirty = true;
+            if (db > m_hold[c]) m_hold[c] = db;
+            m_holdAt[c] = now;
+        } else if (m_hold[c] > kMinDb && now - m_holdAt[c] > qint64(kHoldMs)) {
+            const float next = qMax(kMinDb, m_hold[c] - float(kHoldFall * dt));
+            if (next < m_hold[c] - 0.01f) dirty = true;
+            m_hold[c] = next;
         }
     }
     // A latched clip has to keep repainting or its pulse never advances.
@@ -199,18 +207,39 @@ void LevelMeter::paintEvent(QPaintEvent*)
     // The rung ladder, in dB rather than pixels, so a segment is worth the same
     // on a short strip meter and a tall bus meter.
     const int rungs = int((kMaxDb - kMinDb) / kRungDb);
-    const QColor cut = t.dark ? QColor(0, 0, 0, 150) : QColor(0, 0, 0, 60);
-    const QColor ghost = bbcolor::mix(t.well, t.text, t.dark ? 0.10 : 0.14);
+    const int tidx = themeIndex();
+    if (tidx != m_cachedTheme) {
+        m_cachedTheme = tidx;
+        m_cut = t.dark ? QColor(0, 0, 0, 150) : QColor(0, 0, 0, 60);
+        m_ghost = bbcolor::mix(t.well, t.text, t.dark ? 0.10 : 0.14);
+        m_grid = bbcolor::mix(t.well, t.text, 0.26);
+        m_ref = bbcolor::mix(t.well, t.text, 0.55);
+        m_fastCol = bbcolor::mix(t.text, t.meterHigh, 0.35);
+        m_textCol = bbcolor::mix(t.text, t.well, 0.15);
+        m_haloCol = t.well;
+        m_haloCol.setAlpha(220);
+        m_gradTop = -1;   // rebuild gradient when theme changes
+    }
+    if (top != m_gradTop || bot != m_gradBot) {
+        m_gradTop = top;
+        m_gradBot = bot;
+        m_grad = QLinearGradient(0, bot, 0, top);
+        m_grad.setColorAt(0.0,              t.meterLow);
+        m_grad.setColorAt(dbToFrac(-18.0f), t.meterLow);
+        m_grad.setColorAt(dbToFrac(-6.0f),  t.meterMid);
+        m_grad.setColorAt(dbToFrac(-1.0f),  t.meterHigh);
+        m_grad.setColorAt(1.0,              t.meterPeak);
+    }
 
     // --- pass 1: troughs, and the ladder ghosted over them ----------------
     for (int c = 0; c < m_channels; ++c) {
         const int x = x0 + c * (bw + gap);
         p.fillRect(x, top, bw, span, t.well);
         p.setPen(Qt::NoPen);
-        p.setBrush(ghost);
+        p.setBrush(m_ghost);
         for (int i = 1; i < rungs; ++i) {
             const int y = bot - int(double(i) / rungs * span);
-            p.fillRect(x, y, bw, 1, ghost);
+            p.fillRect(x, y, bw, 1, m_ghost);
         }
     }
 
@@ -220,17 +249,15 @@ void LevelMeter::paintEvent(QPaintEvent*)
     // it ended up underneath the next channel's trough, and it used to be alpha
     // 28 - between 1.17:1 and 1.38:1, which is to say invisible in every theme.
     if (!m_stale) {
-        QColor grid = bbcolor::mix(t.well, t.text, 0.26);
         for (float db : { -6.0f, -12.0f, -20.0f, -30.0f, -40.0f }) {
             const int y = bot - int(dbToFrac(db) * span);
-            p.setPen(grid);
+            p.setPen(m_grid);
             for (int c = 0; c < m_channels; ++c) {
                 const int x = x0 + c * (bw + gap);
                 p.drawLine(x, y, x + bw - 1, y);   // stop at each channel
             }
         }
-        QColor ref = bbcolor::mix(t.well, t.text, 0.55);
-        p.setPen(ref);
+        p.setPen(m_ref);
         const int y0 = bot - int(dbToFrac(0.0f) * span);
         for (int c = 0; c < m_channels; ++c) {
             const int x = x0 + c * (bw + gap);
@@ -247,28 +274,21 @@ void LevelMeter::paintEvent(QPaintEvent*)
             if (lit > 0) {
                 // Colour boundaries sit at fixed dB, laid out in widget
                 // coordinates rather than in the bar's own.
-                QLinearGradient g(0, bot, 0, top);
-                g.setColorAt(0.0,              t.meterLow);
-                g.setColorAt(dbToFrac(-18.0f), t.meterLow);
-                g.setColorAt(dbToFrac(-6.0f),  t.meterMid);
-                g.setColorAt(dbToFrac(-1.0f),  t.meterHigh);
-                g.setColorAt(1.0,              t.meterPeak);
-                p.fillRect(x, bot - lit, bw, lit, g);
+                p.fillRect(x, bot - lit, bw, lit, m_grad);
 
                 // Punch the rungs back out of the lit column. Segmentation is
                 // what makes a level countable rather than a smear of colour.
                 p.setPen(Qt::NoPen);
                 for (int i = 1; i < rungs; ++i) {
                     const int y = bot - int(double(i) / rungs * span);
-                    if (y >= bot - lit) p.fillRect(x, y, bw, 1, cut);
+                    if (y >= bot - lit) p.fillRect(x, y, bw, 1, m_cut);
                 }
             }
 
             // The engine's own fast value, over the eye-paced bar.
             if (m_db[c] > kMinDb) {
                 const int y = bot - int(dbToFrac(m_db[c]) * span);
-                p.fillRect(x, qBound(top, y - 1, bot - 2), bw, 2,
-                           bbcolor::mix(t.text, t.meterHigh, 0.35));
+                p.fillRect(x, qBound(top, y - 1, bot - 2), bw, 2, m_fastCol);
             }
 
             // Peak hold.
@@ -312,12 +332,11 @@ void LevelMeter::paintEvent(QPaintEvent*)
             const QRect box(0, top + (m_clipped ? bbui::px(7) : 1), w, bbui::px(11));
             // The halo is the trough colour, not black: a black outline on a
             // light theme reads as a smudge rather than a number.
-            QColor halo = t.well; halo.setAlpha(220);
-            p.setPen(halo);
+            p.setPen(m_haloCol);
             for (int dx = -1; dx <= 1; ++dx)
                 for (int dy = -1; dy <= 1; ++dy)
                     if (dx || dy) p.drawText(box.translated(dx, dy), Qt::AlignCenter, txt);
-            p.setPen(hp >= -0.5f ? t.meterPeak : bbcolor::mix(t.text, t.well, 0.15));
+            p.setPen(hp >= -0.5f ? t.meterPeak : m_textCol);
             p.drawText(box, Qt::AlignCenter, txt);
         }
     }
@@ -409,6 +428,22 @@ void EqThumb::paintEvent(QPaintEvent*)
         p.setPen(bbcolor::ensureContrast(t.textDim, t.well, bbcolor::kTextFloor));
         p.drawText(box, Qt::AlignCenter, tag);
     }
+
+    if (m_hover) {
+        QFont f = p.font();
+        f.setPixelSize(qMax(7, bbui::fs(8)));
+        f.setBold(true);
+        p.setFont(f);
+        const QString tag = "EDIT";
+        const QRectF tb = QFontMetricsF(f).boundingRect(tag).adjusted(-3, -1, 3, 1);
+        const QRectF box(r.right() - tb.width() - 4, r.top() + 3, tb.width(), tb.height());
+        const QColor fill = bbcolor::fitFill(t.accent, bbcolor::kTextFloor);
+        p.setPen(Qt::NoPen);
+        p.setBrush(fill);
+        p.drawRoundedRect(box, 2, 2);
+        p.setPen(onFill(fill));
+        p.drawText(box, Qt::AlignCenter, tag);
+    }
 }
 
 void EqThumb::mousePressEvent(QMouseEvent*) { if (m_onClick) m_onClick(); }
@@ -430,18 +465,38 @@ QSize ElidedLabel::minimumSizeHint() const
     return s;
 }
 
+bool ElidedLabel::event(QEvent* e)
+{
+    if (e->type() == QEvent::ToolTipChange && !m_settingTip) {
+        m_baseTip = toolTip();
+        m_elideTipActive = false;
+    }
+    return QLabel::event(e);
+}
+
 void ElidedLabel::paintEvent(QPaintEvent* e)
 {
     const QString full = text();
     const QRect cr = contentsRect();
     const QFontMetrics fm(fontMetrics());
     if (fm.horizontalAdvance(full) <= cr.width()) {
-        if (!toolTip().isEmpty()) setToolTip(QString());
+        if (m_elideTipActive && toolTip() != m_baseTip) {
+            m_settingTip = true;
+            setToolTip(m_baseTip);
+            m_settingTip = false;
+        }
+        m_elideTipActive = false;
         QLabel::paintEvent(e);
         return;
     }
     // setToolTip schedules no repaint, so this cannot loop.
-    if (toolTip() != full) setToolTip(full);
+    const QString want = m_baseTip.isEmpty() ? full : (full + "\n" + m_baseTip);
+    if (toolTip() != want) {
+        m_settingTip = true;
+        setToolTip(want);
+        m_settingTip = false;
+    }
+    m_elideTipActive = true;
 
     // Too long: draw the stylesheet's own plate, then the shortened text on top.
     // The text is never written back, so setText through a QLabel* still works

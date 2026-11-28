@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <cstdio>
 #include <cctype>
+#include <cstddef>
 #include <cstring>
 #include <cstdlib>
 #include <cmath>
@@ -34,6 +35,7 @@ static pid_t engine_pid_unchecked()
 {
     int fd = shm_open(shm_name(), O_RDONLY, 0600);
     if (fd < 0) return -1;
+    if (!shm_validate_fd(fd, offsetof(Shared, samplerate))) { close(fd); return -1; }
     void* m = mmap(nullptr, sizeof(Shared), PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (m == MAP_FAILED) return -1;
@@ -47,6 +49,11 @@ static Shared* map_shm(bool rw = true)
 {
     int fd = shm_open(shm_name(), rw ? O_RDWR : O_RDONLY, 0600);
     if (fd < 0) { std::fprintf(stderr, "bb-ctl: engine not running (%s)\n", shm_name()); return nullptr; }
+    if (!shm_validate_fd(fd, sizeof(Shared))) {
+        std::fprintf(stderr, "bb-ctl: invalid or unsafe shm (%s)\n", shm_name());
+        close(fd);
+        return nullptr;
+    }
     void* m = mmap(nullptr, sizeof(Shared), PROT_READ | (rw ? PROT_WRITE : 0), MAP_SHARED, fd, 0);
     close(fd);
     if (m == MAP_FAILED) { perror("mmap"); return nullptr; }
@@ -55,6 +62,7 @@ static Shared* map_shm(bool rw = true)
         std::fprintf(stderr, "bb-ctl: engine/tool version mismatch "
                              "(engine v%u/%uB, tool v%u/%zuB). Rebuild both and restart the engine.\n",
                      s->version.load(), s->struct_size.load(), kVersion, sizeof(Shared));
+        munmap(m, sizeof(Shared));
         return nullptr;
     }
     return s;
@@ -332,10 +340,22 @@ static EqParams* eq_target(Shared* s, const char* name, std::string& label)
     return nullptr;
 }
 
-static void send_cmd(Shared* s, Command c)
+static bool vban_str_safe(const char* s, bool host_only)
 {
-    s->cmd.store(c, std::memory_order_relaxed);
-    s->cmd_seq.fetch_add(1, std::memory_order_release);
+    if (!s) return false;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+        const unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f) return false;
+        if (host_only) {
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == ':' || c == '-'))
+                return false;
+        } else {
+            if (c == '"' || c == '\\' || c == '{' || c == '}' || c == '[' || c == ']')
+                return false;
+        }
+    }
+    return true;
 }
 
 int main(int argc, char** argv)
@@ -447,8 +467,8 @@ int main(int argc, char** argv)
         std::printf("engine pid %d   heartbeat %u   rate %.0f   dsp load %.1f%%\n\n",
                     s->engine_pid.load(), s->engine_heartbeat.load(),
                     s->samplerate.load(), s->dsp_load.load() / 10.0);
-        char hw[kHwStrips][kNameLen], out[kPhysBuses][kNameLen];
-        uint32_t seq;
+        char hw[kHwStrips][kNameLen] = {}, out[kPhysBuses][kNameLen] = {};
+        uint32_t seq = 0;
         for (int t = 0; t < 8 && !routing_read(s->routing, seq, hw, out); ++t) {}
         char lstrip[kStrips][kLabelLen], lbus[kBuses][kLabelLen];
         bool lok = false;
@@ -519,17 +539,23 @@ int main(int argc, char** argv)
         for (int b = 0; b < kBuses; ++b) std::printf("%s%s ", kBusName[b], s->rec.bus_on[b].load() ? "*" : "-");
         std::printf("\n");
 
+        VbanOutCfg vout[kVbanStreams] = {};
+        VbanInCfg  vin [kVbanStreams] = {};
+        bool vok = false;
+        for (int t = 0; t < 16 && !vok; ++t) vok = vban_read(s->vban, vout, vin);
         std::printf("\nVBAN      %-4s %-9s %-18s %-6s %s\n", "#", "DIR", "NAME", "PORT", "DETAIL");
-        for (int i = 0; i < kVbanStreams; ++i) {
-            const VbanOutCfg& o = s->vban.out[i];
-            if (o.enabled) std::printf("          %-4d %-9s %-18s %-6d -> %s  from %s\n",
-                i + 1, "out", o.name, o.port, o.host[0] ? o.host : "(no host)",
-                kBusName[clampi(o.source_bus, 0, kBuses - 1)]);
-        }
-        for (int i = 0; i < kVbanStreams; ++i) {
-            const VbanInCfg& n = s->vban.in[i];
-            if (n.enabled) std::printf("          %-4d %-9s %-18s %-6d <- source bb_vban_in_%d\n",
-                i + 1, "in", n.name, n.port, i + 1);
+        if (vok) {
+            for (int i = 0; i < kVbanStreams; ++i) {
+                const VbanOutCfg& o = vout[i];
+                if (o.enabled) std::printf("          %-4d %-9s %-18s %-6d -> %s  from %s\n",
+                    i + 1, "out", o.name, o.port, o.host[0] ? o.host : "(no host)",
+                    kBusName[clampi(o.source_bus, 0, kBuses - 1)]);
+            }
+            for (int i = 0; i < kVbanStreams; ++i) {
+                const VbanInCfg& n = vin[i];
+                if (n.enabled) std::printf("          %-4d %-9s %-18s %-6d <- source bb_vban_in_%d\n",
+                    i + 1, "in", n.name, n.port, i + 1);
+            }
         }
 
         // Pre-fader buses take each strip at its send, not its fader. Shown as
@@ -1051,10 +1077,16 @@ int main(int argc, char** argv)
             return 0;
         }
         if (w == "save" && argc >= 5) {
+            const std::string prof_name = argv[4];
+            if (prof_name.empty() || prof_name.find('/') != std::string::npos ||
+                prof_name.find("..") != std::string::npos || prof_name == ".") {
+                std::fprintf(stderr, "bb-ctl: invalid profile name '%s'\n", argv[4]);
+                return 1;
+            }
             mkdir(preset_dir().c_str(), 0755);
             mkdir(eq_profile_dir().c_str(), 0755);
-            const std::string path = eq_profile_dir() + "/" + argv[4] + ".txt";
-            if (!eq_write_file(eq_capture(*eq, argv[4]), path.c_str())) {
+            const std::string path = eq_profile_dir() + "/" + prof_name + ".txt";
+            if (!eq_write_file(eq_capture(*eq, prof_name), path.c_str())) {
                 std::fprintf(stderr, "bb-ctl: cannot write %s\n", path.c_str());
                 return 1;
             }
@@ -1069,6 +1101,7 @@ int main(int argc, char** argv)
         const std::string dir = argv[2];
         const char* name = argv[4];
         if (std::strcmp(name, "-") == 0) name = "";
+        ShmWriteLock lk;
         routing_write_begin(s->routing);
         if (dir == "in") {
             const int i = atoi(argv[3]) - 1;
@@ -1092,9 +1125,10 @@ int main(int argc, char** argv)
     if (cmd == "rec" && argc >= 3) {
         const std::string w = argv[2];
         if (w == "file" && argc >= 4) {
-            s->rec.cfg_seq.fetch_add(1, std::memory_order_acq_rel);
+            ShmWriteLock lk;
+            seqlock_write_begin(s->rec.cfg_seq);
             std::snprintf(s->rec.rec_path, kNameLen, "%s", argv[3]);
-            s->rec.cfg_seq.fetch_add(1, std::memory_order_release);
+            seqlock_write_end(s->rec.cfg_seq);
         } else if (w == "bus" && argc >= 4) {
             const int b = bus_index(argv[3]);
             if (b < 0) { std::fprintf(stderr, "bus must be A1..A3,B1,B2\n"); return 1; }
@@ -1108,9 +1142,10 @@ int main(int argc, char** argv)
     if (cmd == "play" && argc >= 3) {
         const std::string w = argv[2];
         if (w == "file" && argc >= 4) {
-            s->rec.cfg_seq.fetch_add(1, std::memory_order_acq_rel);
+            ShmWriteLock lk;
+            seqlock_write_begin(s->rec.cfg_seq);
             std::snprintf(s->rec.play_path, kNameLen, "%s", argv[3]);
-            s->rec.cfg_seq.fetch_add(1, std::memory_order_release);
+            seqlock_write_end(s->rec.cfg_seq);
         } else if (w == "start") send_cmd(s, kCmdPlayStart);
         else if (w == "stop")    send_cmd(s, kCmdPlayStop);
         else if (w == "gain" && argc >= 4) s->rec.gain_db.store(clampf(atof(argv[3]), -60.0f, 12.0f));
@@ -1130,7 +1165,28 @@ int main(int argc, char** argv)
         const int i = atoi(argv[3]) - 1;
         if (i < 0 || i >= kVbanStreams) { std::fprintf(stderr, "stream 1..%d\n", kVbanStreams); return 1; }
         const std::string w = argv[4];
-        s->vban.seq.fetch_add(1, std::memory_order_acq_rel);
+        if (dir == "out") {
+            if (w == "host" && argc >= 6 && !vban_str_safe(argv[5], true)) {
+                std::fprintf(stderr, "bb-ctl: invalid VBAN host\n"); return 1;
+            }
+            if (w == "name" && argc >= 6 && !vban_str_safe(argv[5], false)) {
+                std::fprintf(stderr, "bb-ctl: invalid VBAN name\n"); return 1;
+            }
+            if (w == "port" && argc >= 6) {
+                const int p = atoi(argv[5]);
+                if (p < 1 || p > 65535) { std::fprintf(stderr, "port 1..65535\n"); return 1; }
+            }
+        } else if (dir == "in") {
+            if (w == "name" && argc >= 6 && !vban_str_safe(argv[5], false)) {
+                std::fprintf(stderr, "bb-ctl: invalid VBAN name\n"); return 1;
+            }
+            if (w == "port" && argc >= 6) {
+                const int p = atoi(argv[5]);
+                if (p < 1 || p > 65535) { std::fprintf(stderr, "port 1..65535\n"); return 1; }
+            }
+        } else { usage(); return 1; }
+        ShmWriteLock lk;
+        seqlock_write_begin(s->vban.seq);
         if (dir == "out") {
             VbanOutCfg& o = s->vban.out[i];
             if      (w == "on")  o.enabled = 1;
@@ -1146,7 +1202,7 @@ int main(int argc, char** argv)
             else if (w == "port" && argc >= 6) n.port = atoi(argv[5]);
             else if (w == "name" && argc >= 6) std::snprintf(n.name, sizeof(n.name), "%s", argv[5]);
         }
-        s->vban.seq.fetch_add(1, std::memory_order_release);
+        seqlock_write_end(s->vban.seq);
         return 0;
     }
 
@@ -1161,9 +1217,10 @@ int main(int argc, char** argv)
         if (idx < 0 || idx >= (strip ? kStrips : kBuses)) {
             std::fprintf(stderr, "index out of range\n"); return 1;
         }
-        s->labels.seq.fetch_add(1, std::memory_order_acq_rel);
+        ShmWriteLock lk;
+        seqlock_write_begin(s->labels.seq);
         std::snprintf(strip ? s->labels.strip[idx] : s->labels.bus[idx], kLabelLen, "%s", text);
-        s->labels.seq.fetch_add(1, std::memory_order_release);
+        seqlock_write_end(s->labels.seq);
         return 0;
     }
 
@@ -1174,6 +1231,7 @@ int main(int argc, char** argv)
         auto resolve = [](const char* n) {
             std::string v = n;
             if (v.find('/') != std::string::npos) return v;
+            if (v.size() > 4 && v.compare(v.size() - 4, 4, ".bbp") == 0) return v;
             return presets_path() + "/" + v + ".bbp";
         };
         if (w == "list") {
